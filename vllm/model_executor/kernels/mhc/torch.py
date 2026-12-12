@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+
 import torch
+
+_USE_DSV41_GATES = os.getenv("MI250_DSV41_MHC") == "1"
 
 
 def mhc_pre_delayed_torch(
@@ -20,23 +24,50 @@ def mhc_pre_delayed_torch(
     hc_mult = residual.shape[1]
     x = (residual.flatten(1) if x is None else x).float()
     mixes = (x @ fn.t()) * torch.rsqrt(x.square().mean(-1, keepdim=True) + rms_eps)
-    pre = (
-        torch.sigmoid(mixes[:, :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + hc_pre_eps
-    )
-    post = (
-        torch.sigmoid(
-            mixes[:, hc_mult : 2 * hc_mult] * hc_scale[1]
-            + hc_base[hc_mult : 2 * hc_mult]
+    fast = False
+    if _USE_DSV41_GATES and torch.version.hip and residual.is_cuda:
+        from vllm.platforms.rocm import on_gfx90a
+
+        fast = (
+            on_gfx90a()
+            and residual.shape[1:] == (4, 5120)
+            and 0 < mixes.shape[0] <= 8192
+            and mixes.shape[1:] == (24,)
+            and hc_scale.shape == (3,)
+            and hc_base.shape == (24,)
+            and sinkhorn_repeat == 20
+            and all(
+                a.is_contiguous()
+                and a.dtype == torch.float32
+                and a.device == residual.device
+                for a in (mixes, hc_scale, hc_base)
+            )
         )
-        * hc_post_mult_value
-    )
-    comb = mixes[:, 2 * hc_mult :].view(-1, hc_mult, hc_mult) * hc_scale[2]
-    comb = comb + hc_base[2 * hc_mult :].view(1, hc_mult, hc_mult)
-    comb = torch.softmax(comb, dim=-1) + hc_sinkhorn_eps
-    comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
-    for _ in range(sinkhorn_repeat - 1):
-        comb = comb / (comb.sum(dim=-1, keepdim=True) + hc_sinkhorn_eps)
+    if fast:
+        from vllm.models.deepseek_v41.amd.ops.mhc_gfx90a import gates
+
+        pre, post, comb = gates(
+            mixes, hc_scale, hc_base, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value
+        )
+    else:
+        pre = (
+            torch.sigmoid(mixes[:, :hc_mult] * hc_scale[0] + hc_base[:hc_mult])
+            + hc_pre_eps
+        )
+        post = (
+            torch.sigmoid(
+                mixes[:, hc_mult : 2 * hc_mult] * hc_scale[1]
+                + hc_base[hc_mult : 2 * hc_mult]
+            )
+            * hc_post_mult_value
+        )
+        comb = mixes[:, 2 * hc_mult :].view(-1, hc_mult, hc_mult) * hc_scale[2]
+        comb = comb + hc_base[2 * hc_mult :].view(1, hc_mult, hc_mult)
+        comb = torch.softmax(comb, dim=-1) + hc_sinkhorn_eps
         comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
+        for _ in range(sinkhorn_repeat - 1):
+            comb = comb / (comb.sum(dim=-1, keepdim=True) + hc_sinkhorn_eps)
+            comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
     layer_input = (
         residual[:, 0]
         if pre_mix is None
