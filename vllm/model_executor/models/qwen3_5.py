@@ -36,6 +36,7 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -123,6 +124,33 @@ class Qwen3_5MoeProcessingInfo(Qwen3VLProcessingInfo):
         return self.ctx.get_hf_config((Qwen3_5MoeConfig, Qwen3_5MoeTextConfig))
 
 
+class Qwen3_5DenseMLP(Qwen3NextMLP):
+    def forward(self, x):
+        gate = self.gate_up_proj
+        fp8_linear = getattr(getattr(gate, "quant_method", None), "fp8_linear", None)
+        fused = getattr(fp8_linear, "apply_qwen_swiglu", None)
+        if (
+            fused is not None
+            and not torch.compiler.is_compiling()
+            and not envs.VLLM_BATCH_INVARIANT
+            and gate.tp_size == 2
+            and gate.bias is None
+            and not gate.gather_output
+            and gate.weight.shape == (1088, 81920)
+            and gate.weight.dtype == torch.float8_e4m3fn
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and x.shape[1] == 5120
+            and 0 < x.shape[0] <= 16
+        ):
+            if not getattr(self, "_logged_fp8_swiglu", False):
+                logger.info_once("Using gfx90a fused FP8 gate/up and SwiGLU for TP2.")
+                self._logged_fp8_swiglu = True
+            out, _ = self.down_proj(fused(gate, x))
+            return out
+        return super().forward(x)
+
+
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
     def __init__(
         self,
@@ -174,7 +202,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 prefix=f"{prefix}.mlp",
             )
         elif config.model_type == "qwen3_5_text":
-            self.mlp = Qwen3NextMLP(
+            self.mlp = Qwen3_5DenseMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
