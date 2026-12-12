@@ -17,6 +17,72 @@ _TOPK_WORKSPACE_BYTES = 1024 * 1024
 
 
 @triton.jit
+def _qsa_mqa_shared_keys_kernel(
+    q_ptr,
+    k_cache_ptr,
+    page_table_ptr,
+    token_to_req_ptr,
+    query_positions_ptr,
+    sequence_lengths_ptr,
+    visible_blocks_ptr,
+    logits_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_q_dim,
+    stride_cache_block,
+    stride_cache_token,
+    stride_cache_dim,
+    stride_table_req,
+    stride_table_page,
+    stride_logits_row,
+    num_rows,
+    num_columns,
+    num_pages,
+    num_requests,
+    score_divisor,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    QUERY_TILE: tl.constexpr,
+) -> None:
+    # One paged key tile is shared by neighboring queries of a single request.
+    # Preserve the original reduction along the head dimension for every score.
+    first_row = tl.program_id(0) * QUERY_TILE
+    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    dims = tl.arange(0, BLOCK_D)
+    sequence_length = tl.load(sequence_lengths_ptr)
+    logical_pages = columns // PAGE_SIZE
+    valid_col = (columns < num_columns) & (logical_pages < PAGE_TABLE_WIDTH)
+    physical = tl.load(page_table_ptr + logical_pages * stride_table_page,
+                       mask=valid_col, other=-1)
+    valid_key = valid_col & (physical >= 0) & (physical < num_pages)
+    keys = tl.load(k_cache_ptr + tl.maximum(physical, 0)[:, None].to(tl.int64) * stride_cache_block
+                   + (columns % PAGE_SIZE)[:, None] * stride_cache_token
+                   + dims[None, :] * stride_cache_dim,
+                   mask=valid_key[:, None] & (dims[None, :] < HEAD_DIM), other=0.0).to(tl.float32)
+    for j in tl.static_range(QUERY_TILE):
+        row = first_row + j
+        request = tl.load(token_to_req_ptr + row, mask=row < num_rows, other=-1)
+        position = tl.load(query_positions_ptr + row, mask=row < num_rows, other=-1)
+        visible = tl.minimum((position+1) // COMPRESS_RATIO, tl.where(request == 0, sequence_length, 0) // COMPRESS_RATIO)
+        if tl.program_id(1) == 0:
+            tl.store(visible_blocks_ptr + row, visible, mask=row < num_rows)
+        score = tl.full((BLOCK_N,), 0, tl.float32)
+        if tl.program_id(1) * BLOCK_N < visible:
+            for head in tl.static_range(NUM_HEADS):
+                q = tl.load(q_ptr + row * stride_q_row + head * stride_q_head + dims * stride_q_dim,
+                            mask=(row < num_rows) & (dims < HEAD_DIM), other=0.0).to(tl.float32)
+                score += tl.maximum(tl.sum(keys * q[None, :], axis=1), 0.)
+        tl.store(logits_ptr + row * stride_logits_row + columns,
+                 tl.where(valid_key & (request == 0) & (columns < visible), score / score_divisor, -float("inf")),
+                 mask=(row < num_rows) & (columns < num_columns))
+
+
+@triton.jit
 def _qsa_mqa_paged_kernel(
     q_ptr,
     k_cache_ptr,
@@ -65,52 +131,59 @@ def _qsa_mqa_paged_kernel(
     )
     if tl.program_id(1) == 0:
         tl.store(visible_blocks_ptr + row, visible)
-    logical_page = columns // PAGE_SIZE
-    page_offset = columns % PAGE_SIZE
-    valid = (
-        (row < num_rows)
-        & (columns < num_columns)
-        & (columns < visible)
-        & (request >= 0)
-        & (request < num_requests)
-        & (logical_page < PAGE_TABLE_WIDTH)
-    )
-    safe_logical_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
-    physical_page = tl.load(
-        page_table_ptr
-        + safe_request * stride_table_req
-        + safe_logical_page * stride_table_page,
-        mask=valid,
-        other=-1,
-    )
-    valid &= (physical_page >= 0) & (physical_page < num_pages)
-    # physical_page * block stride can overflow int32 for large caches.
-    safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
-    score = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    if tl.program_id(1) * BLOCK_N < visible:
+        logical_page = columns // PAGE_SIZE
+        page_offset = columns % PAGE_SIZE
+        valid = (
+            (row < num_rows)
+            & (columns < num_columns)
+            & (columns < visible)
+            & (request >= 0)
+            & (request < num_requests)
+            & (logical_page < PAGE_TABLE_WIDTH)
+        )
+        safe_logical_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
+        physical_page = tl.load(
+            page_table_ptr
+            + safe_request * stride_table_req
+            + safe_logical_page * stride_table_page,
+            mask=valid,
+            other=-1,
+        )
+        valid &= (physical_page >= 0) & (physical_page < num_pages)
+        # physical_page * block stride can overflow int32 for large caches.
+        safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
+        score = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
-    for head in tl.static_range(0, NUM_HEADS):
-        query = tl.load(
-            q_ptr + row * stride_q_row + head * stride_q_head + dims * stride_q_dim,
-            mask=dims < HEAD_DIM,
-            other=0.0,
-        ).to(tl.float32)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_physical_page[:, None] * stride_cache_block
-            + page_offset[:, None] * stride_cache_token
-            + dims[None, :] * stride_cache_dim,
-            mask=valid[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
-        ).to(tl.float32)
-        dot = tl.sum(keys * query[None, :], axis=1)
-        score += tl.maximum(dot, 0.0)
+        for head in tl.static_range(0, NUM_HEADS):
+            query = tl.load(
+                q_ptr + row * stride_q_row + head * stride_q_head + dims * stride_q_dim,
+                mask=dims < HEAD_DIM,
+                other=0.0,
+            ).to(tl.float32)
+            keys = tl.load(
+                k_cache_ptr
+                + safe_physical_page[:, None] * stride_cache_block
+                + page_offset[:, None] * stride_cache_token
+                + dims[None, :] * stride_cache_dim,
+                mask=valid[:, None] & (dims[None, :] < HEAD_DIM),
+                other=0.0,
+            ).to(tl.float32)
+            dot = tl.sum(keys * query[None, :], axis=1)
+            score += tl.maximum(dot, 0.0)
 
-    score /= score_divisor
-    tl.store(
-        logits_ptr + row * stride_logits_row + columns,
-        tl.where(valid, score, -float("inf")),
-        mask=(row < num_rows) & (columns < num_columns),
-    )
+        score /= score_divisor
+        tl.store(
+            logits_ptr + row * stride_logits_row + columns,
+            tl.where(valid, score, -float("inf")),
+            mask=(row < num_rows) & (columns < num_columns),
+        )
+    else:
+        tl.store(
+            logits_ptr + row * stride_logits_row + columns,
+            -float("inf"),
+            mask=(row < num_rows) & (columns < num_columns),
+        )
 
 
 @triton.jit
@@ -641,7 +714,15 @@ def qsa_mqa_paged(
     if not q.shape[0] or not columns:
         return logits, visible_blocks
     block_n = 32
-    _qsa_mqa_paged_kernel[(q.shape[0], triton.cdiv(columns, block_n))](
+    share_keys = False
+    if page_table.shape[0] == 1 and q.shape[0] >= 128 and q.shape[1:] == (4, 128) and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx90a
+
+        share_keys = on_gfx90a()
+    query_tile = 4 if share_keys else 1
+    kernel = _qsa_mqa_shared_keys_kernel if share_keys else _qsa_mqa_paged_kernel
+    launch = {"QUERY_TILE": query_tile} if share_keys else {}
+    kernel[(triton.cdiv(q.shape[0], query_tile), triton.cdiv(columns, block_n))](
         q,
         k_cache,
         page_table,
@@ -672,6 +753,7 @@ def qsa_mqa_paged(
         BLOCK_D=triton.next_power_of_2(q.shape[2]),
         COMPRESS_RATIO=compress_ratio,
         num_warps=4,
+        **launch,
     )
     return logits, visible_blocks
 
@@ -743,9 +825,18 @@ def qsa_select_paged_tokens(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor | None = None,
+    *,
+    max_seq_len: int | None = None,
 ) -> torch.Tensor:
     """Score, select, and expand QSA indices without host synchronization."""
     rows = q.shape[0]
+    if rows >= 128 and q.dtype == torch.float8_e4m3fn and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx90a
+
+        if on_gfx90a():
+            # Every E4M3FN value is exactly representable in BF16. Convert a
+            # query once before scanning independent key tiles and row chunks.
+            q = q.to(torch.bfloat16)
     output_width = token_topk + compress_ratio - 1
     if out is None:
         out = torch.empty((rows, output_width), dtype=torch.int32, device=q.device)
@@ -756,6 +847,11 @@ def qsa_select_paged_tokens(
 
     columns = page_table.shape[1] * k_cache.shape[1]
     block_topk = token_topk // compress_ratio
+    # Keep captured launches shape-stable. On the eager prefill path the
+    # scheduler supplies an upper bound without reading a tensor on the host.
+    if max_seq_len is not None and not torch.cuda.is_current_stream_capturing():
+        visible = max_seq_len // compress_ratio
+        columns = min(columns, triton.cdiv(max(block_topk, visible), 32) * 32)
     rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1))
     chunk_rows = min(rows, rows_per_chunk)
     blocks_buffer = torch.empty(
@@ -775,6 +871,7 @@ def qsa_select_paged_tokens(
             query_positions[row_slice],
             sequence_lengths,
             compress_ratio,
+            num_columns=columns,
         )
         blocks = blocks_buffer[: row_end - row_start]
         use_cooperative_topk = (
@@ -825,6 +922,39 @@ def qsa_select_paged_tokens(
     return out
 
 
+@triton.jit
+def _stage_qsa_kv(K, V, table, kout, vout, remap, physical_pages,
+                  ks0, ks1, vs0, vs1, PAGE: tl.constexpr,
+                  DIM: tl.constexpr, BLOCK: tl.constexpr):
+    page = tl.program_id(0)
+    tile = tl.program_id(1)
+    pos = tile * BLOCK + tl.arange(0, BLOCK)
+    physical = tl.load(table + page)
+    valid = (physical >= 0) & (physical < physical_pages)
+    if tile == 0:
+        tl.store(remap + page, tl.where(valid, page, -1))
+    token = pos // DIM
+    channel = pos % DIM
+    base = tl.maximum(physical, 0).to(tl.int64)
+    mask = valid & (token < PAGE)
+    k = tl.load(K + base * ks0 + token * ks1 + channel, mask, other=0.0)
+    v = tl.load(V + base * vs0 + token * vs1 + channel, mask, other=0.0)
+    offset = page.to(tl.int64) * (PAGE * DIM) + pos
+    tl.store(kout + offset, k.to(tl.bfloat16), token < PAGE)
+    tl.store(vout + offset, v.to(tl.float16), token < PAGE)
+
+
+def _stage_qsa_pages(k, v, table, pages):
+    shape = (pages, k.shape[1], 1, k.shape[3])
+    keys = torch.empty(shape, device=k.device, dtype=torch.bfloat16)
+    values = torch.empty(shape, device=k.device, dtype=torch.float16)
+    remap = torch.empty((1, pages), device=k.device, dtype=torch.int32)
+    _stage_qsa_kv[(pages, triton.cdiv(k.shape[1] * k.shape[3], 512))](
+        k, v, table, keys, values, remap, k.shape[0], k.stride(0), k.stride(1),
+        v.stride(0), v.stride(1), PAGE=k.shape[1], DIM=k.shape[3], BLOCK=512)
+    return keys, values, remap
+
+
 def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -833,6 +963,7 @@ def qsa_sparse_paged_attention(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
+    *, max_seq_len: int = 0,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged bf16 or fp8 K/V caches."""
     if not q.is_cuda or not HAS_TRITON:
@@ -877,6 +1008,7 @@ def qsa_sparse_paged_attention(
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
     base_programs = q.shape[0] * k_cache.shape[2]
+    launch_options = {}
     small_profile_limit = 8 if block_m <= 8 else 4
 
     # Tuned on GB300 for the Qwen-Air TP1, TP2, and TP4 attention shapes.
@@ -891,6 +1023,25 @@ def qsa_sparse_paged_attention(
         block_n, target_splits, partial_warps = 64, 4, 2
     else:
         block_n, target_splits, partial_warps = 64, 1, 2
+        if (
+            base_programs >= 1024
+            and group_size == 6
+            and head_dim == 256
+            and is_fp8
+            and current_platform.is_rocm()
+        ):
+            from vllm.platforms.rocm import on_gfx90a
+
+            if on_gfx90a():
+                # gfx90a benefits from four waves per program for this paged
+                # TP4 prefill shape. Keep the score/merge tiling and decode path.
+                partial_warps = 4
+                launch_options["waves_per_eu"] = 2
+                if (0 < max_seq_len <= 131072 and block_table.shape[0] == 1
+                        and k_cache.shape[2] == 1 and not torch.cuda.is_current_stream_capturing()):
+                    pages = min(block_table.shape[1], triton.cdiv(max_seq_len, k_cache.shape[1]))
+                    k_cache, v_cache, block_table = _stage_qsa_pages(
+                        k_cache, v_cache, block_table, pages)
     # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
     # stage keeps the wide TP4 tile within that shared-memory budget.
     partial_stages = 1 if current_platform.is_rocm() else 2
@@ -953,6 +1104,7 @@ def qsa_sparse_paged_attention(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
+        **launch_options,
         num_warps=partial_warps,
         num_stages=partial_stages,
     )

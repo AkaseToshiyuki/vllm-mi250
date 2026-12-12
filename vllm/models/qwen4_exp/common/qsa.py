@@ -23,6 +23,7 @@ class Qwen4ExpQSAMetadata(AttentionMetadata):
     max_query_len: int
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
+    max_seq_len: int = 0
 
 
 class Qwen4ExpQSAMetadataBuilder(AttentionMetadataBuilder[Qwen4ExpQSAMetadata]):
@@ -49,6 +50,7 @@ class Qwen4ExpQSAMetadataBuilder(AttentionMetadataBuilder[Qwen4ExpQSAMetadata]):
         return Qwen4ExpQSAMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             max_query_len=common_attn_metadata.max_query_len,
+            max_seq_len=common_attn_metadata.max_seq_len,
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=common_attn_metadata.slot_mapping,
         )
