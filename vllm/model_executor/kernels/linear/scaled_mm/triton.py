@@ -192,6 +192,35 @@ class TritonFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
 
 
 class TritonFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+    def process_weights_after_loading(self, layer):
+        super().process_weights_after_loading(layer)
+        if not current_platform.is_rocm():
+            return
+        from vllm.platforms.rocm import on_gfx90a
+
+        if not on_gfx90a():
+            return
+        weight = layer.weight
+        params = self._get_layer_params(layer)
+        scales = params.block_scale
+        n, k = weight.shape
+        if (weight.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+                or tuple(self.weight_group_shape) != (128, 128)
+                or scales.shape != ((n+127)//128, (k+127)//128)
+                or n % 128 or k % 128 or scales.dtype != torch.float32):
+            return
+        # Keep vLLM's canonical checkpoint tensor for tied or introspected weights.
+        # These are dense projections only. Routed MoE experts stay packed FP8.
+        w = weight.view(n//128,128,k//128,128).float()
+        dense = (w * scales[:,None,:,None]).to(torch.bfloat16).reshape(n,k)
+        layer.register_buffer("_glm_dense_bf16", dense, persistent=False)
+
+    def apply_weights(self, layer, x, bias=None, **kwargs):
+        dense = getattr(layer, "_glm_dense_bf16", None)
+        if dense is not None and x.dtype == torch.bfloat16:
+            return torch.nn.functional.linear(x, dense, bias)
+        return super().apply_weights(layer, x, bias, **kwargs)
+
     @classmethod
     def is_supported(cls, compute_capability=None):
         if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):

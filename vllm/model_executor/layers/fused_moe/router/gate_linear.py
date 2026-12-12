@@ -374,6 +374,15 @@ class GateLinear(ReplicatedLinear):
                 output = bf16x3_router_gemm(x, self.weight)
             return self._return(output)
 
+        if (self.allow_cublas_router_gemm and x.dtype == torch.bfloat16
+                and x.ndim == 2 and 0 < x.shape[0] <= 8 and x.is_contiguous()
+                and self.weight.shape == (288, 4096) and self.weight.is_contiguous()
+                and current_platform.is_rocm()):
+            from vllm.platforms.rocm import on_gfx90a
+            if on_gfx90a():
+                from vllm.models.glm5next.amd.ops.glm_router_proj import project
+                return self._return(project(x, self.weight, 512, 8))
+
         # Tier 6: cuBLAS bf16→fp32
         if self.allow_cublas_router_gemm and x.dtype == torch.bfloat16:
             if self.is_gfx950:

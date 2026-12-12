@@ -356,6 +356,7 @@ def fused_moe_kernel(
     USE_TMA_B: tl.constexpr = False,
     USE_TMA_A: tl.constexpr = False,
     C_IS_SORTED: tl.constexpr = False,
+    CDNA2_BLOCK_FP8: tl.constexpr = False,
 ):
     """Implements the fused computation for a Mixture of Experts (MOE) using
     token and expert matrices.
@@ -561,6 +562,11 @@ def fused_moe_kernel(
             ).reshape((BLOCK_SIZE_N, BLOCK_SIZE_K))
             if not SWAP_AB:
                 b = b.T
+        if CDNA2_BLOCK_FP8:
+            # E4M3FN values upcast exactly to BF16 on CDNA2. Keep the
+            # original FP32 accumulator and block scale arithmetic.
+            a = a.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
+            b = b.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
         # We accumulate along the K dimension.
         if use_int8_w8a16:
             accumulator = tl.dot(a, b.to(compute_type), acc=accumulator)
@@ -572,7 +578,13 @@ def fused_moe_kernel(
                     a_scale_ptrs + offs_ks * stride_ask, mask=token_mask, other=0.0
                 )
                 b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk)
-                if SWAP_AB:
+                if group_n >= BLOCK_SIZE_N and group_n % BLOCK_SIZE_N == 0:
+                    # Every column in this tile shares one scalar scale.
+                    if SWAP_AB:
+                        accumulator += tl.dot(b, a) * b_scale * a_scale[None, :]
+                    else:
+                        accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale
+                elif SWAP_AB:
                     accumulator += tl.dot(b, a) * b_scale[:, None] * a_scale[None, :]
                 else:
                     accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
@@ -937,9 +949,21 @@ def invoke_fused_moe_triton_kernel(
     if A_scale is not None and A_scale.ndim == 0:
         A_scale = A_scale.reshape(1)
 
+    cdna2_block_fp8 = False
+    if (
+        use_fp8_w8a8
+        and block_shape is not None
+        and all(block_shape)
+        and A.dtype == B.dtype == torch.float8_e4m3fn
+        and current_platform.is_rocm()
+    ):
+        from vllm.platforms.rocm import on_gfx90a
+
+        cdna2_block_fp8 = on_gfx90a()
+
     fused_moe_kernel[grid](
-        A,
-        B,
+        A.view(torch.uint8) if cdna2_block_fp8 else A,
+        B.view(torch.uint8) if cdna2_block_fp8 else B,
         b_desc,
         C,
         B_bias,
@@ -987,6 +1011,7 @@ def invoke_fused_moe_triton_kernel(
         USE_TMA_B=use_tma_b,
         USE_TMA_A=use_tma_a,
         C_IS_SORTED=C_is_sorted,
+        CDNA2_BLOCK_FP8=cdna2_block_fp8,
         **config,
     )
 
@@ -1419,9 +1444,21 @@ def get_default_config(
         # swap-AB kernel keeps it efficient on Hopper down to the smallest
         # batches, so prefer N=64 through low batch sizes. CUDA only (validated
         # on NVIDIA); ROCm keeps its prior tile/pipeline sizes.
+        if ((M == 4 or 96 <= M <= 256) and (E, N, K, topk) == (36, 2048, 4096, 8)
+                and tuple(block_shape) == (128, 128) and current_platform.is_rocm()):
+            from vllm.platforms.rocm import on_gfx90a
+            if on_gfx90a():
+                return dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=64, BLOCK_SIZE_K=128,
+                            GROUP_SIZE_M=1 if M<=16 else 32, SPLIT_K=1, num_warps=4, num_stages=2)
+        block_k = block_shape[1]
         if current_platform.is_rocm():
             block_n = block_shape[0]
             num_stages = num_stages_rocm
+            if (M, E, N, K, topk) == (1, 288, 256, 4096, 8) and tuple(block_shape) == (128, 128):
+                from vllm.platforms.rocm import on_gfx90a
+
+                if on_gfx90a():
+                    block_n = block_k = 64
         elif M <= 8 and block_shape[0] % 64 == 0:
             block_n = 64
             # The smallest batches are memory-latency bound, so a deeper
@@ -1434,7 +1471,7 @@ def get_default_config(
         config = {
             "BLOCK_SIZE_M": 16 if M <= 64 else 64,
             "BLOCK_SIZE_N": block_n,
-            "BLOCK_SIZE_K": block_shape[1],
+            "BLOCK_SIZE_K": block_k,
             "GROUP_SIZE_M": 1 if M <= 16 else 32,
             "SPLIT_K": 1,
             "num_warps": 4,

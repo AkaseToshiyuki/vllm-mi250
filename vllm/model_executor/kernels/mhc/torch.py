@@ -2,6 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
+from vllm.platforms import current_platform
+
+
+def _use_gfx90a_mhc(residual: torch.Tensor) -> bool:
+    if not residual.is_cuda or not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx90a
+
+    return on_gfx90a()
+
 
 def mhc_pre_delayed_torch(
     residual: torch.Tensor,
@@ -100,6 +110,20 @@ def mhc_pre_torch(
     num_tokens = residual_flat.shape[0]
     fn_flat = fn
 
+    if (_use_gfx90a_mhc(residual) and 0 < num_tokens <= 8 and hc_mult == 4 and hidden_size == 4096
+            and residual.is_contiguous() and fn.is_contiguous()
+            and residual.ndim == 3 and hc_scale.is_contiguous() and hc_base.is_contiguous()):
+        from vllm.models.glm5next.amd.ops.glm_mhc_fused import pre
+        return pre(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
+                   hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
+
+    if (_use_gfx90a_mhc(residual) and num_tokens >= 16 and hc_mult == 4 and hidden_size == 4096
+            and residual.is_contiguous() and fn.is_contiguous()
+            and residual.ndim == 3 and hc_scale.is_contiguous() and hc_base.is_contiguous()):
+        from vllm.models.glm5next.amd.ops.glm_mhc_bulk import bulk_pre
+        return bulk_pre(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
+                        hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
+
     x = residual_flat.view(num_tokens, hc_mult * hidden_size).to(torch.float32)
     mixes = torch.matmul(x, fn_flat.t())
     sqrsum = x.square().sum(dim=-1, keepdim=True)
@@ -116,11 +140,15 @@ def mhc_pre_torch(
     comb_logits = mixes[:, 2 * hc_mult :].view(num_tokens, hc_mult, hc_mult) * hc_scale[
         2
     ] + hc_base[2 * hc_mult :].view(1, hc_mult, hc_mult)
-    comb_mix = torch.softmax(comb_logits, dim=-1) + hc_sinkhorn_eps
-    comb_mix = comb_mix / (comb_mix.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
-    for _ in range(sinkhorn_repeat - 1):
-        comb_mix = comb_mix / (comb_mix.sum(dim=-1, keepdim=True) + hc_sinkhorn_eps)
+    if hc_mult == 4 and _use_gfx90a_mhc(residual):
+        from vllm.models.glm5next.amd.ops.glm_sinkhorn_cdna2 import normalize
+        comb_mix = normalize(comb_logits, hc_sinkhorn_eps, sinkhorn_repeat)
+    else:
+        comb_mix = torch.softmax(comb_logits, dim=-1) + hc_sinkhorn_eps
         comb_mix = comb_mix / (comb_mix.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
+        for _ in range(sinkhorn_repeat - 1):
+            comb_mix = comb_mix / (comb_mix.sum(dim=-1, keepdim=True) + hc_sinkhorn_eps)
+            comb_mix = comb_mix / (comb_mix.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
 
     layer_input = torch.sum(
         pre_mix.unsqueeze(-1) * residual_flat.to(torch.float32), dim=1
@@ -138,6 +166,11 @@ def mhc_post_torch(
     post_layer_mix: torch.Tensor,
     comb_res_mix: torch.Tensor,
 ) -> torch.Tensor:
+    if (_use_gfx90a_mhc(residual) and residual.shape[-2:] == (4, 4096) and residual.dtype == torch.bfloat16
+            and x.is_contiguous() and residual.is_contiguous()
+            and post_layer_mix.is_contiguous() and comb_res_mix.is_contiguous()):
+        from vllm.models.glm5next.amd.ops.glm_mhc_fused import post
+        return post(x, residual, post_layer_mix, comb_res_mix)
     mixed_residual = torch.einsum(
         "...ij,...ih->...jh",
         comb_res_mix.to(torch.float32),

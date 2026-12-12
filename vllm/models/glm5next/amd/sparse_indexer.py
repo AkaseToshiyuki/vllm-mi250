@@ -26,6 +26,7 @@ from vllm.models.glm5next.common.sparse_indexer import (
 )
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import (
+    _ON_GFX90A,
     _ON_GFX942,
     _ON_GFX950,
     _ON_GFX1151,
@@ -43,6 +44,8 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _max_decode_logits_rows,
+    indexer_k_cache_is_shuffled,
+    rocm_fp8_paged_mqa_logits_triton,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -178,6 +181,7 @@ def sparse_attn_indexer_kpool(
     tail_prefix: str | None = None,
     topk_backend: str = "auto",
 ) -> torch.Tensor:
+    cdna2_kpool = _ON_GFX90A and index_kpool > 1 and (kv_cache.ndim < 2 or kv_cache.shape[1] % 16 == 0)
     # careful! this will be None in dummy run
     attn_metadata = get_forward_context().attn_metadata
     fp8_dtype = current_platform.fp8_dtype()
@@ -201,7 +205,7 @@ def sparse_attn_indexer_kpool(
         # [H, B * next_n, max_pool_len] on the stage1 fallback path). This
         # profiling branch returns before invoking the logits kernel itself.
         decode_rows = _max_decode_logits_rows(hidden_states.shape[0])
-        if _ON_GFX942 or _ON_GFX950 or (_ON_RDNA and not _ON_GFX1151):
+        if cdna2_kpool or _ON_GFX942 or _ON_GFX950 or (_ON_RDNA and not _ON_GFX1151):
             workspace_manager.get_simultaneous(
                 ((decode_rows, max_pool_len), torch.float32),
             )
@@ -634,15 +638,27 @@ def sparse_attn_indexer_kpool(
         )
 
         assert padded_q_scale is None
-        logits = rocm_fp8_paged_mqa_logits(
-            padded_q_quant_cast,
-            kv_cache,
-            padded_weights[:num_padded_tokens],
-            seq_lens,
-            decode_metadata.block_table,
-            decode_metadata.schedule_metadata,
-            max_model_len=max_pool_len,
-        )
+        if cdna2_kpool:
+            logits = rocm_fp8_paged_mqa_logits_triton(
+                padded_q_quant_cast,
+                kv_cache,
+                padded_weights[:num_padded_tokens],
+                seq_lens,
+                decode_metadata.block_table,
+                max_pool_len,
+                cdna2=True,
+                shuffled=indexer_k_cache_is_shuffled(kv_cache.shape[1]),
+            )
+        else:
+            logits = rocm_fp8_paged_mqa_logits(
+                padded_q_quant_cast,
+                kv_cache,
+                padded_weights[:num_padded_tokens],
+                seq_lens,
+                decode_metadata.block_table,
+                decode_metadata.schedule_metadata,
+                max_model_len=max_pool_len,
+            )
         num_rows = logits.shape[0]
         # kpool: logits are pool-granular -> select topk_tokens//kpool pools,
         # then expand each pool back to its kpool tokens.
@@ -794,7 +810,7 @@ class SparseAttnIndexerKpool(CustomOp):
         assert isinstance(q_quant, torch.Tensor), (
             "AMD sparse_attn_indexer expects a single FP8 q_quant tensor"
         )
-        if not rocm_aiter_ops.is_enabled():
+        if not _ON_GFX90A and not rocm_aiter_ops.is_enabled():
             raise RuntimeError(
                 "Sparse attention indexer ROCm path is only supported on AITER. "
                 "Please enable aiter with VLLM_ROCM_USE_AITER=1"

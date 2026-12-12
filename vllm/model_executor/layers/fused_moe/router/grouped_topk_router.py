@@ -345,6 +345,15 @@ class GroupedTopKRouter(BaseRouter):
             get_moe_padding_mask(router_logits.shape[0]) if self.skip_padding else None
         )
 
+        from vllm.platforms.rocm import on_gfx90a
+        if (on_gfx90a() and self.num_expert_group == self.topk_group == 1
+                and self.scoring_func == "sigmoid" and self.top_k == 8
+                and router_logits.shape[1] == 288 and router_logits.dtype == torch.float32
+                and router_logits.stride(-1) == 1 and self.e_score_correction_bias is not None
+                and self.e_score_correction_bias.is_contiguous() and not self.num_fused_shared_experts):
+            from vllm.models.glm5next.amd.ops.glm_route_cdna2 import route
+            return route(router_logits, self.e_score_correction_bias, is_padding,
+                         self.renormalize, self.routed_scaling_factor)
         # Select grouped_topk implementation
         if rocm_aiter_ops.is_fused_moe_enabled():
             if not rocm_aiter_ops.is_fusion_moe_shared_experts_enabled():
