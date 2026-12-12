@@ -507,6 +507,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             attn_metadata.block_table,
             token_to_req,
             output[:num_tokens],
+            max_seq_len=attn_metadata.max_seq_len,
         )
         return output
 

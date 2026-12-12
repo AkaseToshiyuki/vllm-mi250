@@ -41,6 +41,8 @@ from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
+from vllm.platforms.rocm import on_gfx90a
+from .ops.hc_gfx90a import projection_mix, mfma_mix
 from .ops.hc import (
     _hc_combine_norm,
     _hc_gate_mix,
@@ -156,6 +158,7 @@ class GatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.use_combine = use_combine
+        self.small_mi250_gate = on_gfx90a() and self.hc_count == 4 and self.hc_lowrank == 320 and self.hidden_size == 2560
 
         norm_size = (
             self.hyper_hidden_size if config.hc_per_branch_norm else config.hidden_size
@@ -259,6 +262,17 @@ class GatedResidual(nn.Module):
                 )
             )
 
+    def _project_gate(self, xn: torch.Tensor, lowrank: torch.Tensor) -> torch.Tensor:
+        weight = self.input_mix_weight_up.weight
+        if (self.small_mi250_gate and xn.ndim == 2 and xn.shape[0] in (1, 3)
+                and xn.dtype == lowrank.dtype == weight.dtype == torch.bfloat16
+                and xn.stride(-1) == lowrank.stride(-1) == 1 and weight.is_contiguous()):
+            if xn.shape[0] == 1:
+                return projection_mix(xn, lowrank, weight, 4, 2)
+            return mfma_mix(xn, lowrank, weight, 8, 64, 2)
+        gate = self.input_mix_weight_up(hc_silu(lowrank, self.hc_count))
+        return hc_gate_mix(xn, gate, self.hc_count)
+
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -278,9 +292,7 @@ class GatedResidual(nn.Module):
             lowrank = self.input_mix_weight_down(xn)
             injection = None
 
-        lowrank = hc_silu(lowrank, self.hc_count)
-        gate = self.input_mix_weight_up(lowrank)  # [M, D]
-        block_input = hc_gate_mix(xn, gate, self.hc_count)
+        block_input = self._project_gate(xn, lowrank)
 
         return hidden_states, block_input, injection
 
@@ -337,9 +349,7 @@ class GatedResidual(nn.Module):
             lowrank = self.input_mix_weight_down(xn)
             injection = None
 
-        lowrank = hc_silu(lowrank, self.hc_count)
-        gate = self.input_mix_weight_up(lowrank)  # [M, D]
-        block_input = hc_gate_mix(xn, gate, self.hc_count)
+        block_input = self._project_gate(xn, lowrank)
 
         return hidden_states, block_input, injection
 

@@ -1026,6 +1026,39 @@ def qsa_select_paged_tokens(
     return out
 
 
+@triton.jit
+def _stage_qsa_kv(K, V, table, kout, vout, remap, physical_pages,
+                  ks0, ks1, vs0, vs1, PAGE: tl.constexpr,
+                  DIM: tl.constexpr, BLOCK: tl.constexpr):
+    page = tl.program_id(0)
+    tile = tl.program_id(1)
+    pos = tile * BLOCK + tl.arange(0, BLOCK)
+    physical = tl.load(table + page)
+    valid = (physical >= 0) & (physical < physical_pages)
+    if tile == 0:
+        tl.store(remap + page, tl.where(valid, page, -1))
+    token = pos // DIM
+    channel = pos % DIM
+    base = tl.maximum(physical, 0).to(tl.int64)
+    mask = valid & (token < PAGE)
+    k = tl.load(K + base * ks0 + token * ks1 + channel, mask, other=0.0)
+    v = tl.load(V + base * vs0 + token * vs1 + channel, mask, other=0.0)
+    offset = page.to(tl.int64) * (PAGE * DIM) + pos
+    tl.store(kout + offset, k.to(tl.bfloat16), token < PAGE)
+    tl.store(vout + offset, v.to(tl.float16), token < PAGE)
+
+
+def _stage_qsa_pages(k, v, table, pages):
+    shape = (pages, k.shape[1], 1, k.shape[3])
+    keys = torch.empty(shape, device=k.device, dtype=torch.bfloat16)
+    values = torch.empty(shape, device=k.device, dtype=torch.float16)
+    remap = torch.empty((1, pages), device=k.device, dtype=torch.int32)
+    _stage_qsa_kv[(pages, triton.cdiv(k.shape[1] * k.shape[3], 512))](
+        k, v, table, keys, values, remap, k.shape[0], k.stride(0), k.stride(1),
+        v.stride(0), v.stride(1), PAGE=k.shape[1], DIM=k.shape[3], BLOCK=512)
+    return keys, values, remap
+
+
 def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -1034,6 +1067,7 @@ def qsa_sparse_paged_attention(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
+    *, max_seq_len: int = 0,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged bf16 or fp8 K/V caches."""
     if not q.is_cuda or not HAS_TRITON:
@@ -1083,6 +1117,7 @@ def qsa_sparse_paged_attention(
     if cdna_bf16:
         # tl.dot with fewer than 16 rows is slow on CDNA3/4; pad the head group.
         block_m = max(block_m, 16)
+    launch_options = {}
     small_profile_limit = 8 if block_m <= 8 else 4
 
     if cdna_bf16 and base_programs >= 32:
@@ -1110,6 +1145,25 @@ def qsa_sparse_paged_attention(
         if cdna_version in (3, 4):
             # FP8 K/V on CDNA3 and CDNA4 is faster with one warp per program.
             partial_warps = 1
+        if (
+            base_programs >= 1024
+            and group_size == 6
+            and head_dim == 256
+            and is_fp8
+            and current_platform.is_rocm()
+        ):
+            from vllm.platforms.rocm import on_gfx90a
+
+            if on_gfx90a():
+                # gfx90a benefits from four waves per program for this paged
+                # TP4 prefill shape. Keep the score/merge tiling and decode path.
+                partial_warps = 4
+                launch_options["waves_per_eu"] = 2
+                if (0 < max_seq_len <= 131072 and block_table.shape[0] == 1
+                        and k_cache.shape[2] == 1 and not torch.cuda.is_current_stream_capturing()):
+                    pages = min(block_table.shape[1], triton.cdiv(max_seq_len, k_cache.shape[1]))
+                    k_cache, v_cache, block_table = _stage_qsa_pages(
+                        k_cache, v_cache, block_table, pages)
     # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
     # stage keeps the wide TP4 tile within that shared-memory budget.
     partial_stages = 1 if current_platform.is_rocm() else 2
@@ -1172,6 +1226,7 @@ def qsa_sparse_paged_attention(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
+        **launch_options,
         num_warps=partial_warps,
         num_stages=partial_stages,
     )

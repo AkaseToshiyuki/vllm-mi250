@@ -1266,7 +1266,9 @@ class RocmPlatform(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
-        # We only enable custom allreduce for MI300 series
+        if on_gfx90a():
+            return os.getenv("QWEN_GFX90A_STAGED_AR") == "1"
+        # Default support on other ROCm platforms.
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
 
     @classmethod
