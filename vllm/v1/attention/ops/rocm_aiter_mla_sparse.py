@@ -656,7 +656,9 @@ def _fp8_paged_mqa_logits_decode_kernel(
     BLOCK_KV: tl.constexpr,  # positions per tile; must divide BLOCK_SIZE
     N_SPLITS: tl.constexpr,  # KV-tile parallelism factor (grid dim 1)
     NEXT_N: tl.constexpr,  # query positions per batch (1 = decode; >1 = MTP verify)
-    CTX_PER_ROW: tl.constexpr,  # ctx_lens is already per-(b, n)
+    CTX_PER_ROW: tl.constexpr,
+    CDNA2: tl.constexpr,
+    SHUFFLED: tl.constexpr,
 ):
     # scale_region_off = block_size*D//4 needs D % 4 == 0 (D=128).
     tl.static_assert(HEAD_SIZE % 4 == 0)
@@ -673,10 +675,11 @@ def _fp8_paged_mqa_logits_decode_kernel(
 
     h = tl.arange(0, NUM_HEADS)
     d = tl.arange(0, HEAD_SIZE)
-    # keep q/kv fp8 -> fp8 MFMA (f32 accum), not the slow f32 path
     q = tl.load(
         q_ptr + b * stride_q_b + n * stride_q_n + h[:, None] * stride_q_h + d[None, :]
     )
+    if CDNA2:
+        q = q.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
     w = tl.load(weights_ptr + row * stride_w_row + h).to(tl.float32)  # [H]
 
     kv_col = tl.arange(0, BLOCK_KV)
@@ -691,8 +694,15 @@ def _fp8_paged_mqa_logits_decode_kernel(
         ).to(tl.int64)
         pos_in_blk = pos - logical_blk * BLOCK_SIZE  # [BLOCK_KV] == pos % BLOCK_SIZE
 
-        # block-flat layout: values region, then scales region.
-        val_off = page * stride_kvblk_fp8 + pos_in_blk[:, None] * HEAD_SIZE + d[None, :]
+        token = pos_in_blk[:, None]
+        dim = d[None, :]
+        if SHUFFLED:
+            # Same 16x16 tile order as the GLM k-pool writer.
+            value = (token // 16 * 16 * HEAD_SIZE + dim // 16 * 256
+                     + token % 16 * 16 + dim % 16)
+        else:
+            value = token * HEAD_SIZE + dim
+        val_off = page * stride_kvblk_fp8 + value
         kv = tl.load(
             kv_val_ptr + val_off, mask=mask_pos[:, None], other=0.0
         )  # [BLOCK_KV, D] fp8
@@ -702,9 +712,10 @@ def _fp8_paged_mqa_logits_decode_kernel(
             other=0.0,
         )  # [BLOCK_KV]
 
-        # fp8 upcasts exactly; bit-identical on gfx942, ~1e-5 rel on gfx950
-        # (accum order), top-k unchanged.
-        s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H]
+        if CDNA2:
+            # CDNA2 has BF16 MFMA but no FP8 MFMA. This upcast is exact.
+            kv = kv.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
+        s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H], FP32 accumulation
         s = tl.maximum(s, 0.0)
         s = s * w[None, :]
         s = tl.sum(s, axis=1)  # [BLOCK_KV]
@@ -719,13 +730,17 @@ def rocm_fp8_paged_mqa_logits_triton(
     context_lens: torch.Tensor,
     block_tables: torch.Tensor,
     max_model_len: int,
+    *,
+    cdna2: bool = False,
+    shuffled: bool = False,
 ) -> torch.Tensor:
-    """Triton paged MQA-logits for decode and MTP; matches the torch ref but
-    has no host sync, so it is safe to capture under a full CUDA graph."""
+    """Paged MQA scores. Callers must mask logits beyond each row length."""
     batch_size, next_n, num_heads, head_size = q_fp8.shape
     block_size = kv_cache_fp8.shape[1]
-    BLOCK_KV = 64
+    BLOCK_KV = 16 if cdna2 else 64
     assert block_size % BLOCK_KV == 0
+    if cdna2:
+        assert q_fp8.dtype == torch.float8_e4m3fn
 
     fp8_dtype = current_platform.fp8_dtype()
     num_blocks = kv_cache_fp8.shape[0]
@@ -749,8 +764,8 @@ def rocm_fp8_paged_mqa_logits_triton(
     tiles_cap = (max_model_len + BLOCK_KV - 1) // BLOCK_KV
     N_SPLITS = max(1, min(max(1, _decode_cu_count()), tiles_cap, 1024 // rows))
     _fp8_paged_mqa_logits_decode_kernel[(rows, N_SPLITS)](
-        q_fp8,
-        kv_val,
+        q_fp8.view(torch.uint8) if cdna2 else q_fp8,
+        kv_flat if cdna2 else kv_val,
         kv_scale,
         weights,
         cl,
@@ -774,6 +789,8 @@ def rocm_fp8_paged_mqa_logits_triton(
         N_SPLITS=N_SPLITS,
         NEXT_N=next_n,
         CTX_PER_ROW=ctx_per_row,
+        CDNA2=cdna2,
+        SHUFFLED=shuffled,
         num_warps=4,
         num_stages=2,
     )
@@ -874,6 +891,19 @@ def rocm_fp8_paged_mqa_logits(
 
     batch_size, next_n = q_fp8.shape[:2]
     block_size = kv_cache_fp8.shape[1]
+
+    if (
+        get_cdna_version() == 2
+        and compress_ratio in (1, 2)
+        and block_size % 16 == 0
+        and q_fp8.shape[2:] == (32, 128)
+        and q_fp8.dtype == torch.float8_e4m3fn
+        and q_fp8.stride(-1) == 1
+    ):
+        return rocm_fp8_paged_mqa_logits_triton(
+            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len,
+            cdna2=True, shuffled=cache_layout != "NORMAL" and indexer_k_cache_is_shuffled(block_size),
+        )
 
     # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
     # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
@@ -1055,6 +1085,13 @@ def rocm_fp8_mqa_logits(
     from vllm._aiter_ops import rocm_aiter_ops
 
     k_fp8, scale = kv
+
+    from vllm.platforms.rocm import on_gfx90a
+    if (on_gfx90a() and q.shape[-1] == 128 and q.stride(-1) == 1
+            and k_fp8.stride(-1) == 1 and q.shape[1] == 32
+            and q.dtype == k_fp8.dtype == torch.float8_e4m3fn and scale.dtype == torch.float32):
+        from vllm.models.deepseek_v41.amd.ops.index_prefill_cdna2 import logits
+        return logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
 
     if _ON_GFX942 and rocm_aiter_ops.is_enabled():
         from aiter.ops.flydsl import flydsl_fp8_mqa_logits

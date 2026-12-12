@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import inspect
+import os
 from functools import cache
 
 import torch
@@ -20,7 +21,12 @@ def _has_tilelang_mhc() -> bool:
     if current_platform.is_cuda():
         return True
     if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx942
+        from vllm.platforms.rocm import on_gfx90a, on_gfx942
+
+        # The delayed TileLang collapse can return corrupt BF16 layer inputs
+        # on MI250. Keep the opt-in V4.1 profile on the checked Torch/Triton path.
+        if on_gfx90a() and os.getenv("MI250_DSV41_MHC") == "1":
+            return False
 
         # TileLang MHC currently produces incorrect results on gfx942. Keep
         # gfx942 on the existing torch/triton fallbacks until that path is fixed.

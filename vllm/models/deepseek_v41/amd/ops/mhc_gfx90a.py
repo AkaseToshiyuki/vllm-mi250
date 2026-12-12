@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DeepSeek V4.1 delayed mHC gates. One wave per four tokens on CDNA2."""
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _gates(M, Scale, Base, Pre, Post, Comb, n, pre_eps, eps, post_mult):
+    t = tl.program_id(0) * 4 + tl.arange(0, 4)
+    i = tl.arange(0, 4)
+    mask = t[:, None] < n
+    off = t[:, None] * 24 + i[None, :]
+    out = t[:, None] * 4 + i[None, :]
+    pre = tl.load(M + off, mask, 0.0) * tl.load(Scale) + tl.load(Base + i)[None, :]
+    post = tl.load(M + off + 4, mask, 0.0) * tl.load(Scale + 1)
+    post += tl.load(Base + 4 + i)[None, :]
+    tl.store(Pre + out, tl.sigmoid(pre) + pre_eps, mask)
+    tl.store(Post + out, tl.sigmoid(post) * post_mult, mask)
+
+    # Keep the 4x4 matrix in registers across all 20 Sinkhorn iterations.
+    ij = 4 * i[:, None] + i[None, :]
+    live = t[:, None, None] < n
+    a = tl.load(M + 24 * t[:, None, None] + 8 + ij[None, :, :], live, 0.0)
+    a = a * tl.load(Scale + 2) + tl.load(Base + 8 + ij)[None, :, :]
+    a = tl.exp(a - tl.max(a, 2)[:, :, None])
+    a = a / tl.sum(a, 2)[:, :, None] + eps
+    a = a / (tl.sum(a, 1)[:, None, :] + eps)
+    for _ in range(19):
+        a = a / (tl.sum(a, 2)[:, :, None] + eps)
+        a = a / (tl.sum(a, 1)[:, None, :] + eps)
+    tl.store(Comb + 16 * t[:, None, None] + ij[None, :, :], a, live)
+
+
+def gates(mixes, scale, base, pre_eps, eps, post_mult):
+    n = mixes.shape[0]
+    pre = mixes.new_empty((n, 4))
+    post = torch.empty_like(pre)
+    comb = mixes.new_empty((n, 4, 4))
+    with torch.cuda.device(mixes.device):
+        _gates[(triton.cdiv(n, 4),)](
+            mixes,
+            scale,
+            base,
+            pre,
+            post,
+            comb,
+            n,
+            pre_eps,
+            eps,
+            post_mult,
+            num_warps=1,
+            enable_fp_fusion=False,
+        )
+    return pre, post, comb

@@ -1577,10 +1577,21 @@ class SparseAttnIndexer(CustomOp):
         assert isinstance(q_quant, torch.Tensor), (
             "AMD sparse_attn_indexer expects a single FP8 q_quant tensor"
         )
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx90a, on_gfx950
 
+        # V4.1 pre-inserts FP8 keys. Use the in-tree gather and top-k ops
+        # with the CDNA2 prefill / decode scorers for this geometry only.
+        cdna2_v41 = (
+            on_gfx90a()
+            and self.skip_k_cache_insert
+            and self.compress_ratio in (1, 2)
+            and self.topk_tokens == 512
+            and self.head_dim == 128
+            and q_quant.dtype == torch.float8_e4m3fn
+        )
         if (
-            rocm_aiter_ops.is_enabled()
+            cdna2_v41
+            or rocm_aiter_ops.is_enabled()
             or rocm_aiter_ops.is_rdna_aiter_enabled()
             # The so-called AITER sparse indexer op has a native gfx950 path:
             # its cache insert, MQA logits, and top-k fallbacks are implemented
