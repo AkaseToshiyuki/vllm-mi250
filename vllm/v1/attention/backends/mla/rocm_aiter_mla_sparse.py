@@ -731,6 +731,19 @@ class ROCMAiterMLASparseMetadataBuilder(
         # qo_indptr (qo_indptr = [0, 1, 2, ..., num_tokens]) and max_qo_len=1.
         # We pad get_mla_metadata_info_v1's batch_size to max_num_batched_tokens
         # so the buffers are large enough for any decode shape we might see.
+        from vllm.platforms.rocm import on_gfx90a
+
+        if on_gfx90a():
+            self._use_persistent_metadata = False
+            self._mla_kv_dtype = (
+                current_platform.fp8_dtype()
+                if self.kv_cache_dtype.startswith("fp8") else self.model_dtype
+            )
+            self._prev_req_extent = 0
+            self._prev_indices_extent = 0
+            self._prev_metadata_key = None
+            return
+
         from aiter import dtypes, get_mla_metadata_info_v1
 
         # Keep metadata sizing consistent with the padded tensor shape passed
@@ -1502,6 +1515,47 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # NOTE(lucas): for the sparse FlashMLA kernels the kernels want to use
         # MQA 576/512 approach for both prefill and decode
+
+        from vllm.platforms.rocm import on_gfx90a
+
+        if on_gfx90a():
+            if isinstance(q, tuple):
+                q = torch.cat(q, dim=-1)
+            rows, stride = flat_kv_row_view(kv_c_and_k_pe_cache, attn_metadata.block_size)
+            fp8 = self.kv_cache_dtype.startswith("fp8")
+            dtypes = (current_platform.fp8_dtype(), torch.uint8) if fp8 else (rows.dtype, rows.dtype)
+            rows = rows.view(dtypes[1])
+            tokens = q.shape[0]
+            candidates = fit_kpool_indices_to_aiter(
+                self.topk_indices_buffer[:tokens], attn_metadata.topk_tokens
+            )
+            if (not fp8 and q.dtype == torch.bfloat16 and rows.dtype == q.dtype
+                    and q.shape[1:] == (8, 512) and rows.shape[1] == 512
+                    and q.stride(-1) == 1 and self.kv_lora_rank == 512):
+                from vllm.models.glm5next.amd.ops.glm_sparse_cdna2 import attention
+                return attention(q, rows, candidates, attn_metadata, stride, self.scale), None
+            outs = []
+            block_size = attn_metadata.block_size
+            for start in range(0, tokens, 8):
+                end = min(start + 8, tokens)
+                idx = candidates[start:end].long()
+                valid = idx >= 0
+                idx = idx.clamp_min(0)
+                requests = attn_metadata.req_id_per_token[start:end].long()
+                pages = attn_metadata.block_table[requests[:, None], idx // block_size]
+                slots = pages.long() * stride + idx % block_size
+                key = rows[slots].view(dtypes[0]).float()
+                if fp8:
+                    key = key * layer._k_scale
+                query = q[start:end].float()
+                if q.dtype == current_platform.fp8_dtype():
+                    query = query * layer._q_scale
+                logits = torch.einsum("thd,tkd->thk", query, key) * self.scale
+                prob = logits.masked_fill(~valid[:, None, :], -torch.inf).softmax(dim=-1)
+                prob = torch.nan_to_num(prob, nan=0.0)
+                out = torch.einsum("thk,tkd->thd", prob, key[..., :self.kv_lora_rank])
+                outs.append(out.to(attn_metadata.attn_out_dtype))
+            return torch.cat(outs, dim=0), None
 
         fp8_attention = self.kv_cache_dtype.startswith("fp8")
         # fp8_ds_mla is an opaque per-token byte format (fp8 latent + per-128

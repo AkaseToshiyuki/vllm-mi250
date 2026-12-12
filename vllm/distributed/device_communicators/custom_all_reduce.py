@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from contextlib import contextmanager
 from typing import Literal, cast
 
@@ -165,6 +166,7 @@ class CustomAllreduce:
         self._IS_CAPTURING = False
         self._capture_registered = register_graph_buffers
         self._ptr = 0
+        self.staged_small_ar = False
         self.disabled = True
         self.mnnvl_buffer = None
         self.mnnvl_handle = None
@@ -276,7 +278,27 @@ class CustomAllreduce:
             physical_device_ids = [t.item() for t in gather_list]
             assert current_platform.is_cuda_alike()
             fully_connected = current_platform.is_fully_connected(physical_device_ids)
-        if same_node and world_size > 2 and not fully_connected:
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx90a
+
+            if on_gfx90a():
+                if (not same_node or world_size != 8 or self.batch_invariant
+                        or os.getenv("GLM_GFX90A_STAGED_AR") != "1"
+                        or os.getenv("VLLM_CUSTOM_ALLREDUCE_ALGO") != "1stage"):
+                    return
+                # Restrict this deployment to a verified eight-visible-device TP group.
+                accessible = torch.cuda.device_count() == 8 and all(
+                    torch.cuda.can_device_access_peer(device.index, peer)
+                    for peer in range(8) if peer != device.index
+                )
+                if not _all_ranks_true(group, accessible):
+                    return
+                self.staged_small_ar = True
+                self._capture_registered = False
+                max_size = 65536
+                max_all_gather_size = max_reduce_scatter_size = max_size
+                logger.info("gfx90a staged one-shot TP reduction active for 8, 16, 24, 32 and 64 KiB")
+        if same_node and world_size > 2 and not fully_connected and not self.staged_small_ar:
             logger.warning(
                 "Custom allreduce is disabled because it's not supported on"
                 " more than two PCIe-only GPUs. To silence this warning, "
@@ -514,6 +536,9 @@ class CustomAllreduce:
         if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             return False
         inp_size = inp.numel() * inp.element_size()
+        if self.staged_small_ar:
+            return (inp.dtype == torch.bfloat16 and inp_size in (8192, 16384, 24576, 32768, 65536)
+                    and inp.is_contiguous())
         # custom allreduce requires input byte size to be multiples of 16
         if inp_size % 16 != 0:
             return False
