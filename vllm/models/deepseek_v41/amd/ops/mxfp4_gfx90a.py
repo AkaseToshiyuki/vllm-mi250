@@ -71,6 +71,49 @@ def _reduce_slots(Down, Out, K: tl.constexpr, TOP: tl.constexpr, B: tl.constexpr
     tl.store(Out + t * K + i, acc)
 
 
+@triton.jit
+def _invert_permutation(Order, Keys, Inverse, Size, Experts, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    slot = tl.load(Order + i, mask=i < Size, other=0)
+    key = tl.load(Keys + i, mask=i < Size, other=Experts)
+    tl.store(Inverse + slot, tl.where(key < Experts, i, -1), mask=i < Size)
+
+
+def group_local_routes(ids, experts):
+    """Keep the ragged allocation static while excluding nonlocal rows."""
+    flat = ids.flatten()
+    keys, order = torch.sort(torch.where(flat >= 0, flat, experts), stable=True)
+    bounds = torch.arange(experts + 1, dtype=keys.dtype, device=keys.device)
+    edges = torch.searchsorted(keys, bounds, out_int32=True)
+    inverse = torch.empty_like(keys, dtype=torch.int32)
+    _invert_permutation[(triton.cdiv(flat.numel(), 256),)](
+        order, keys, inverse, flat.numel(), experts, 256
+    )
+    return edges[1:] - edges[:-1], order, inverse
+
+
+@triton.jit
+def _combine_ragged(
+    Down, Inverse, Out, Stride, ColStride, K: tl.constexpr, B: tl.constexpr
+):
+    row = tl.program_id(1)
+    cols = tl.program_id(0) * B + tl.arange(0, B)
+    acc = tl.full((B,), 0.0, tl.float32)
+    for j in tl.static_range(6):
+        idx = tl.load(Inverse + row * 6 + j)
+        acc += tl.load(
+            Down + idx * Stride + cols * ColStride, mask=idx >= 0, other=0
+        ).to(tl.float32)
+    tl.store(Out + row * K + cols, acc)
+
+
+def combine_local_routes(down, inverse, output):
+    """Skip the undefined tail of the grouped GEMM, including all-remote rows."""
+    _combine_ragged[(5120 // 256, output.shape[0])](
+        down, inverse, output, down.stride(0), down.stride(1), 5120, 256, num_warps=1
+    )
+
+
 def _storage(tensor):
     return getattr(getattr(tensor, "storage", None), "data", None)
 

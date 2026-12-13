@@ -4,6 +4,7 @@ import functools
 import importlib
 import inspect
 import math
+import os
 from collections.abc import Callable
 from importlib.util import find_spec
 
@@ -43,6 +44,7 @@ else:
 logger = init_logger(__name__)
 
 FP8_DTYPE = current_platform.fp8_dtype()
+_CDNA2_CANDIDATES = os.getenv("MI250_DSV41_CANDIDATES") == "1"
 
 
 @functools.cache
@@ -600,6 +602,35 @@ def fp8_paged_mqa_logits_torch(
 
 
 @triton.jit
+def _clear_visible_logits(
+    logits,
+    lengths,
+    width,
+    candidates,
+    limits,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    end = tl.minimum(tl.load(lengths + row), width)
+    if tl.program_id(1) == 0:
+        limit = 2048
+        if end < 2048 * 8:
+            # Top-k emits distinct block IDs. When every visible block was
+            # selected, read it in page order instead of gathering it.
+            idx = tl.arange(0, 2048)
+            selected = tl.load(candidates + row * 2048 + idx)
+            live = tl.cdiv(end, 8)
+            valid = (selected >= 0) & (selected < live)
+            count = tl.sum(valid.to(tl.int32), axis=0)
+            last = tl.max(tl.where(valid, idx + 1, 0), axis=0)
+            limit = tl.where(count == live, -1, last)
+        tl.store(limits + row, limit)
+    for start in tl.range(tl.program_id(1) * TILE, end, tl.num_programs(1) * TILE):
+        pos = start + tl.arange(0, TILE)
+        tl.store(logits + row * width + pos, -float("inf"), pos < end)
+
+
+@triton.jit
 def _fp8_paged_mqa_logits_decode_kernel(
     q_ptr,  # fp8 [B, NEXT_N, H, D]
     kv_val_ptr,  # fp8, block-flat: [num_blocks, block_size*(D+4)]
@@ -628,6 +659,8 @@ def _fp8_paged_mqa_logits_decode_kernel(
     CTX_PER_ROW: tl.constexpr,
     CDNA2: tl.constexpr,
     SHUFFLED: tl.constexpr,
+    Candidates=None,
+    Limits=None,
 ):
     # scale_region_off = block_size*D//4 needs D % 4 == 0 (D=128).
     tl.static_assert(HEAD_SIZE % 4 == 0)
@@ -652,44 +685,75 @@ def _fp8_paged_mqa_logits_decode_kernel(
     w = tl.load(weights_ptr + row * stride_w_row + h).to(tl.float32)  # [H]
 
     kv_col = tl.arange(0, BLOCK_KV)
-    for kv_start in tl.range(split * BLOCK_KV, seq_len, N_SPLITS * BLOCK_KV):
-        pos = kv_start + kv_col
-        # Tiles are page-aligned (BLOCK_KV | BLOCK_SIZE), so a tile is one page.
-        logical_blk = kv_start // BLOCK_SIZE
-        blk_ok = logical_blk < max_blocks  # guard against a wild page -> fault
-        mask_pos = (pos < seq_len) & blk_ok
-        page = tl.load(
-            block_tables_ptr + b * stride_bt_b + logical_blk, mask=blk_ok, other=0
-        ).to(tl.int64)
-        pos_in_blk = pos - logical_blk * BLOCK_SIZE  # [BLOCK_KV] == pos % BLOCK_SIZE
-
-        token = pos_in_blk[:, None]
-        dim = d[None, :]
-        if SHUFFLED:
-            # Same 16x16 tile order as the GLM k-pool writer.
-            value = (token // 16 * 16 * HEAD_SIZE + dim // 16 * 256
-                     + token % 16 * 16 + dim % 16)
+    # Keep the original column coordinates and top-k tie order. Only the
+    # gather changes: each MFMA tile now reads two selected eight-token blocks.
+    if Candidates is None:
+        stop = seq_len
+    else:
+        limit = tl.load(Limits + row)
+        stop = tl.where(limit < 0, seq_len, limit * 8)
+    for kv_start in tl.range(split * BLOCK_KV, stop, N_SPLITS * BLOCK_KV):
+        if Candidates is None:
+            do_tile = True
+            pos = kv_start + kv_col
+            logical_blk = kv_start // BLOCK_SIZE
+            blk_ok = logical_blk < max_blocks
+            mask_pos = (pos < seq_len) & blk_ok
         else:
-            value = token * HEAD_SIZE + dim
-        val_off = page * stride_kvblk_fp8 + value
-        kv = tl.load(
-            kv_val_ptr + val_off, mask=mask_pos[:, None], other=0.0
-        )  # [BLOCK_KV, D] fp8
-        sc = tl.load(
-            kv_scale_ptr + page * stride_kvblk_f32 + scale_region_off + pos_in_blk,
-            mask=mask_pos,
-            other=0.0,
-        )  # [BLOCK_KV]
+            tl.static_assert(CDNA2 and BLOCK_KV == 16)
+            pair = Candidates + row * 2048 + kv_start // 8
+            first = tl.load(pair, mask=limit >= 0, other=kv_start // 8)
+            second = tl.load(pair + 1, mask=limit >= 0, other=kv_start // 8 + 1)
+            # Short requests pad unused candidate slots with -1.
+            do_tile = (first >= 0) | (second >= 0)
+            ids = tl.where(kv_col < 8, first, second)
+            # The dense mask clamps out-of-range blocks to the last column.
+            edge = ids >= tl.cdiv(max_model_len, 8)
+            pos = tl.where(edge, max_model_len - 1, ids * 8 + kv_col % 8)
+            logical_blk = pos // BLOCK_SIZE
+            mask_pos = (ids >= 0) & (pos < seq_len) & (logical_blk < max_blocks)
+            mask_pos &= ~edge | (kv_col % 8 == 0)
+            blk_ok = mask_pos
+        if do_tile:
+            page = tl.load(
+                block_tables_ptr + b * stride_bt_b + logical_blk, mask=blk_ok, other=0
+            ).to(tl.int64)
+            pos_in_blk = (
+                pos - logical_blk * BLOCK_SIZE
+            )  # [BLOCK_KV] == pos % BLOCK_SIZE
 
-        if CDNA2:
-            # CDNA2 has BF16 MFMA but no FP8 MFMA. This upcast is exact.
-            kv = kv.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
-        s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H], FP32 accumulation
-        s = tl.maximum(s, 0.0)
-        s = s * w[None, :]
-        s = tl.sum(s, axis=1)  # [BLOCK_KV]
-        s = s * sc
-        tl.store(logits_ptr + row * stride_logits_row + pos, s, mask=mask_pos)
+            token = pos_in_blk[:, None]
+            dim = d[None, :]
+            if SHUFFLED:
+                # Same 16x16 tile order as the GLM k-pool writer.
+                value = (
+                    token // 16 * 16 * HEAD_SIZE
+                    + dim // 16 * 256
+                    + token % 16 * 16
+                    + dim % 16
+                )
+            else:
+                value = token * HEAD_SIZE + dim
+            value_page = page if Candidates is None else page[:, None]
+            val_off = value_page * stride_kvblk_fp8 + value
+            kv = tl.load(
+                kv_val_ptr + val_off, mask=mask_pos[:, None], other=0.0
+            )  # [BLOCK_KV, D] fp8
+            sc = tl.load(
+                kv_scale_ptr + page * stride_kvblk_f32 + scale_region_off + pos_in_blk,
+                mask=mask_pos,
+                other=0.0,
+            )  # [BLOCK_KV]
+
+            if CDNA2:
+                # CDNA2 has BF16 MFMA but no FP8 MFMA. This upcast is exact.
+                kv = kv.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
+            s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H], FP32 accumulation
+            s = tl.maximum(s, 0.0)
+            s = s * w[None, :]
+            s = tl.sum(s, axis=1)  # [BLOCK_KV]
+            s = s * sc
+            tl.store(logits_ptr + row * stride_logits_row + pos, s, mask=mask_pos)
 
 
 def rocm_fp8_paged_mqa_logits_triton(
@@ -702,6 +766,7 @@ def rocm_fp8_paged_mqa_logits_triton(
     *,
     cdna2: bool = False,
     shuffled: bool = False,
+    candidates: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Paged MQA scores. Callers must mask logits beyond each row length."""
     batch_size, next_n, num_heads, head_size = q_fp8.shape
@@ -732,6 +797,14 @@ def rocm_fp8_paged_mqa_logits_triton(
     # device CU count (304 on gfx942, 256 on gfx950) rather than a gfx950-sized
     # constant. All terms are static at launch, so the grid stays CUDA-graph-safe.
     rows = batch_size * next_n
+    limits = None
+    if candidates is not None:
+        assert cdna2 and ctx_per_row and candidates.shape == (rows, 2048)
+        assert candidates.is_contiguous() and candidates.dtype == torch.int32
+        limits = torch.empty((rows,), dtype=torch.int32, device=candidates.device)
+        _clear_visible_logits[(rows, 128)](
+            out_logits, cl, max_model_len, candidates, limits, 1024
+        )
     tiles_cap = (max_model_len + BLOCK_KV - 1) // BLOCK_KV
     N_SPLITS = max(1, min(max(1, _decode_cu_count()), tiles_cap, 1024 // rows))
     _fp8_paged_mqa_logits_decode_kernel[(rows, N_SPLITS)](
@@ -762,6 +835,8 @@ def rocm_fp8_paged_mqa_logits_triton(
         CTX_PER_ROW=ctx_per_row,
         CDNA2=cdna2,
         SHUFFLED=shuffled,
+        Candidates=candidates,
+        Limits=limits,
         num_warps=4,
         num_stages=2,
     )
@@ -830,6 +905,16 @@ def _accepts_parameters(function: Callable, required: set[str]) -> bool:
     )
 
 
+def _cdna2_paged_layout(q: torch.Tensor, compress_ratio: int) -> bool:
+    return (
+        get_cdna_version() == 2
+        and compress_ratio in (1, 2)
+        and q.shape[-2:] == (32, 128)
+        and q.dtype == torch.float8_e4m3fn
+        and q.stride(-1) == 1
+    )
+
+
 def rocm_fp8_paged_mqa_logits(
     q_fp8: torch.Tensor,
     kv_cache_fp8: torch.Tensor,
@@ -868,17 +953,16 @@ def rocm_fp8_paged_mqa_logits(
     batch_size, next_n = q_fp8.shape[:2]
     block_size = kv_cache_fp8.shape[1]
 
-    if (
-        get_cdna_version() == 2
-        and compress_ratio in (1, 2)
-        and block_size % 16 == 0
-        and q_fp8.shape[2:] == (32, 128)
-        and q_fp8.dtype == torch.float8_e4m3fn
-        and q_fp8.stride(-1) == 1
-    ):
+    if _cdna2_paged_layout(q_fp8, compress_ratio) and block_size % 16 == 0:
         return rocm_fp8_paged_mqa_logits_triton(
-            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len,
-            cdna2=True, shuffled=indexer_k_cache_is_shuffled(block_size),
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            context_lens,
+            block_tables,
+            max_model_len,
+            cdna2=True,
+            shuffled=indexer_k_cache_is_shuffled(block_size),
         )
 
     # C4A only: Flash/DSv3.2 also skip insert but still write SHUFFLE.
@@ -1064,10 +1148,18 @@ def rocm_fp8_mqa_logits(
     k_fp8, scale = kv
 
     from vllm.platforms.rocm import on_gfx90a
-    if (on_gfx90a() and q.shape[-1] == 128 and q.stride(-1) == 1
-            and k_fp8.stride(-1) == 1 and q.shape[1] == 32
-            and q.dtype == k_fp8.dtype == torch.float8_e4m3fn and scale.dtype == torch.float32):
+
+    if (
+        on_gfx90a()
+        and q.shape[-1] == 128
+        and q.stride(-1) == 1
+        and k_fp8.stride(-1) == 1
+        and q.shape[1] == 32
+        and q.dtype == k_fp8.dtype == torch.float8_e4m3fn
+        and scale.dtype == torch.float32
+    ):
         from vllm.models.deepseek_v41.amd.ops.index_prefill_cdna2 import logits
+
         return logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
 
     if _ON_GFX942 and rocm_aiter_ops.is_enabled():
@@ -1442,7 +1534,14 @@ def rocm_aiter_sparse_attn_indexer(
 
         # Decode logits buffer, used by rocm_fp8_paged_mqa_logits.
         decode_rows = _max_decode_logits_rows(hidden_states.shape[0])
-        if _ON_GFX942 or _ON_GFX950 or _ON_RDNA:
+        # The native CDNA2 kernel reduces heads in registers. Profiling may
+        # receive an empty KV placeholder, so exclude the AITER stage-1 path.
+        native_cdna2 = (
+            _cdna2_paged_layout(q_fp8, compress_ratio)
+            and not rocm_aiter_ops.is_enabled()
+            and not rocm_aiter_ops.is_rdna_aiter_enabled()
+        )
+        if _ON_GFX942 or _ON_GFX950 or _ON_RDNA or native_cdna2:
             workspace_manager.get_simultaneous(
                 ((decode_rows, max_model_len), torch.float32),
             )
@@ -1621,18 +1720,54 @@ def rocm_aiter_sparse_attn_indexer(
         assert batch_size == decode_metadata.seq_lens.shape[0]
         num_padded_tokens = batch_size * next_n
 
-        logits = rocm_fp8_paged_mqa_logits(
-            padded_q_fp8_decode_tokens,
-            kv_cache,
-            weights[:num_padded_tokens],
-            decode_metadata.seq_lens,
-            decode_metadata.block_table,
-            decode_metadata.schedule_metadata,
-            max_model_len=max_model_len,
-            compress_ratio=compress_ratio,
+        direct_candidates = (
+            _CDNA2_CANDIDATES
+            and candidate_blocks is not None
+            and candidate_blocks.ndim == 2
+            and topk_tokens == 512
+            and not candidate_write
+            and not decode_metadata.requires_padding
+            and compress_ratio == 1
+            and decode_metadata.seq_lens.numel() == num_padded_tokens
+            and candidate_block_size == 8
+            and candidate_blocks.shape[1] == 2048
+            and candidate_blocks.shape[0] >= num_padded_tokens
+            and candidate_blocks.dtype == torch.int32
+            and candidate_blocks.is_contiguous()
+            and max_model_len >= 32768
+            and (
+                forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+                or layer_attn_metadata.max_seq_len >= 32768
+            )
+            and kv_cache.shape[1] % 16 == 0
+            and _cdna2_paged_layout(padded_q_fp8_decode_tokens, compress_ratio)
         )
+        if direct_candidates:
+            assert candidate_blocks is not None
+            logits = rocm_fp8_paged_mqa_logits_triton(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights[:num_padded_tokens],
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                max_model_len,
+                cdna2=True,
+                shuffled=indexer_k_cache_is_shuffled(kv_cache.shape[1]),
+                candidates=candidate_blocks[:num_padded_tokens],
+            )
+        else:
+            logits = rocm_fp8_paged_mqa_logits(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights[:num_padded_tokens],
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                decode_metadata.schedule_metadata,
+                max_model_len=max_model_len,
+                compress_ratio=compress_ratio,
+            )
 
-        if candidate_blocks is not None:
+        if candidate_blocks is not None and not direct_candidates:
             from vllm.model_executor.layers.sparse_attn_indexer import (
                 _select_candidate_blocks,
             )

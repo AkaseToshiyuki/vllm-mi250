@@ -38,6 +38,7 @@ from ..utils import swiglu_limit_func
 
 logger = init_logger(__name__)
 _USE_DSV41_GEMV = os.getenv("MI250_DSV41_W4A16") == "1"
+_USE_DSV41_GROUPED = os.getenv("MI250_DSV41_GROUPED") == "1"
 
 
 def _triton_kernel_moe_supports_current_device() -> bool:
@@ -1298,19 +1299,19 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
         if global_num_experts == -1:
             global_num_experts = local_num_experts
 
-        if (
-            _USE_DSV41_GEMV
+        dsv41 = (
+            (_USE_DSV41_GEMV or _USE_DSV41_GROUPED)
             and triton_kernels_version == "3.8"
             and global_num_experts == 384
             and local_num_experts == 48
-            and hidden_states.size(0) <= 6
             and activation == MoEActivation.SILU
             and self._lora_context is None
             and not apply_router_weight_on_input
             and a1q_scale is None
             and a2_scale is None
             and current_platform.is_rocm()
-        ):
+        )
+        if dsv41 and _USE_DSV41_GEMV and hidden_states.size(0) <= 6:
             from vllm.models.deepseek_v41.amd.ops.mxfp4_gfx90a import try_routed_gemv
 
             if try_routed_gemv(
@@ -1327,12 +1328,37 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
                 logger.info_once("Using gfx90a DeepSeek V4.1 routed W4A16 GEMV")
                 return
 
-        routing_data, gather_indx, scatter_indx = self._make_routing_data(
-            topk_ids, topk_weights, local_num_experts
-        )
-
         topk = topk_ids.size(1)
+        inverse = None
+        if (
+            dsv41
+            and _USE_DSV41_GROUPED
+            and topk == 6
+            and topk_ids.shape == (hidden_states.size(0), topk)
+            and topk_weights.shape == topk_ids.shape
+            and topk_ids.dtype in (torch.int32, torch.int64)
+            and topk_weights.dtype in (torch.bfloat16, torch.float32)
+            and 64 <= hidden_states.size(0) <= 1024
+            and hidden_states.shape[1:] == (5120,)
+            and hidden_states.dtype == torch.bfloat16
+            and output.shape == hidden_states.shape
+            and output.dtype == hidden_states.dtype
+            and output.is_contiguous()
+        ):
+            from vllm.models.deepseek_v41.amd.ops.mxfp4_gfx90a import (
+                group_local_routes,
+            )
+            from vllm.platforms.rocm import on_gfx90a
 
+            if on_gfx90a():
+                counts, order, inverse = group_local_routes(topk_ids, local_num_experts)
+                routing_data, gather_indx, scatter_indx = _tk38_routing_data(
+                    counts, order, topk_weights.flatten().float(), topk
+                )
+        if inverse is None:
+            routing_data, gather_indx, scatter_indx = self._make_routing_data(
+                topk_ids, topk_weights, local_num_experts
+            )
         if triton_kernels_version == "3.8":
             # Activation and topk-reduce kept unfused from the matmuls (3.8 has
             # no in-kernel scatter+reduce); combine via external index_add.
@@ -1412,6 +1438,13 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
                 )
                 down = down_tt[order]
 
+            if inverse is not None:
+                from vllm.models.deepseek_v41.amd.ops.mxfp4_gfx90a import (
+                    combine_local_routes,
+                )
+
+                combine_local_routes(down, inverse, output)
+                return
             acc = torch.zeros((M, K), dtype=torch.float32, device=hidden_states.device)
             acc.index_add_(0, gather_tok.to(torch.int64), down.to(torch.float32))
             output.view(M, K).copy_(acc.to(output.dtype))

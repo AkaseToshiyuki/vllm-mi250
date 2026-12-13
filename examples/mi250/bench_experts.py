@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Replay one local EP shard of real DSV4.1 experts with controlled routing."""
 
+import argparse
 import json
 import os
 import statistics
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from safetensors import safe_open
 
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts import (
+    gpt_oss_triton_kernels_moe as moe,
+)
 from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe import (
     UnfusedOAITritonExperts,
 )
@@ -69,9 +74,9 @@ def compare(expert, w1, w2, x, ids, weights):
     ref, test = torch.empty_like(x), torch.empty_like(x)
     act = MoEActivation.SILU
 
-    def baseline():
+    def baseline(out=ref):
         expert.apply(
-            ref,
+            out,
             x,
             w1,
             w2,
@@ -89,12 +94,26 @@ def compare(expert, w1, w2, x, ids, weights):
         )
 
     def candidate():
+        if len(x) > 6:
+            with patch.object(moe, "_USE_DSV41_GROUPED", True):
+                baseline(test)
+            return
         assert try_routed_gemv(
             test, x, w1, w2, weights, ids, expert.quant_config, expert.activation, act
         )
 
     baseline()
-    candidate()
+    if len(x) > 6:
+        from vllm.models.deepseek_v41.amd.ops import mxfp4_gfx90a as kernel
+
+        with patch.object(
+            kernel, "combine_local_routes", wraps=kernel.combine_local_routes
+        ) as combine:
+            candidate()
+            combine.assert_called_once()
+        torch.testing.assert_close(ref, test, rtol=0, atol=0)
+    else:
+        candidate()
     delta = (ref.float() - test.float()).abs()
     rel = (delta.norm() / ref.float().norm().clamp(min=1e-12)).item()
     print(
@@ -128,31 +147,37 @@ def compare(expert, w1, w2, x, ids, weights):
                 fn()
             graphs.append(graph)
     torch.cuda.current_stream().wait_stream(stream)
-    for pair, mode in [
-        ((baseline, candidate), "eager"),
-        ([graph.replay for graph in graphs], "graph"),
-    ]:
-        time_pair(pair, mode)
+    if len(x) <= 6:
+        time_pair((baseline, candidate), "eager", 20)
+    time_pair([graph.replay for graph in graphs], "graph", 4 if len(x) > 6 else 20)
     torch.testing.assert_close(ref, test, rtol=0.02, atol=0.01)
+    if len(x) > 6:
+        for value in (-1, 0, 47):
+            ids.fill_(value)
+            for g in graphs:
+                g.replay()
+            torch.testing.assert_close(ref, test, rtol=0, atol=0)
+            if value == -1:
+                assert not test.count_nonzero()
 
 
-def time_pair(pair, mode):
-    fn_times = []
-    for fn in pair:
-        times = []
-        for _ in range(5):
+def time_pair(pair, mode, repeats):
+    samples = [[], []]
+    for i in range(5):
+        for idx in (i % 2, 1 - i % 2):
+            fn = pair[idx]
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)
             start.record()
-            for _ in range(20):
+            for _ in range(repeats):
                 fn()
             end.record()
             end.synchronize()
-            times.append(start.elapsed_time(end) * 50)
-        fn_times.append(statistics.median(times))
+            samples[idx].append(start.elapsed_time(end) * 1000 / repeats)
+    fn_times = list(map(statistics.median, samples))
     print(
         mode,
-        f"unfused_us {fn_times[0]:.1f} direct_us {fn_times[1]:.1f} "
+        f"unfused_us {fn_times[0]:.1f} candidate_us {fn_times[1]:.1f} "
         f"ratio {fn_times[0] / fn_times[1]:.3f}",
         flush=True,
     )
@@ -160,15 +185,25 @@ def time_pair(pair, mode):
 
 @torch.inference_mode()
 def main():
-    if os.getenv("MI250_DSV41_W4A16") == "1":
-        raise RuntimeError("Unset MI250_DSV41_W4A16 to keep the baseline independent")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--grouped", action="store_true")
+    args = parser.parse_args()
+    if moe._USE_DSV41_GEMV or moe._USE_DSV41_GROUPED:
+        raise RuntimeError("Unset the MI250 expert flags for an independent baseline")
     torch.manual_seed(1017)
     expert, w1, w2 = load_shard(Path(os.environ["D"]), 6, 0)
-    for m, count in [(1, 0), (1, 1), (1, 2), (1, 6), (6, 5), (6, 12)]:
-        ids = torch.full((m * 6,), -1, dtype=torch.int32, device="cuda")
-        ids[torch.randperm(m * 6)[:count]] = torch.randperm(
-            48, device="cuda", dtype=torch.int32
-        )[:count]
+    cases = [(1, 0), (1, 1), (1, 2), (1, 6), (6, 5), (6, 12)]
+    if args.grouped:
+        cases = [(m, None) for m in (64, 72, 256, 1024)]
+    for m, count in cases:
+        if count is None:
+            # Six distinct global experts per token, with rank 0 owning [0, 48).
+            ids = torch.rand(m, 384, device="cuda").topk(6).indices.int()
+            ids.masked_fill_(ids >= 48, -1)
+        else:
+            ids = torch.full((m * 6,), -1, dtype=torch.int32, device="cuda")
+            picks = torch.randperm(48, device="cuda", dtype=torch.int32)[:count]
+            ids[torch.randperm(m * 6)[:count]] = picks
         x = torch.randn(m, 5120, device="cuda", dtype=torch.bfloat16)
         weights = torch.rand((m, 6), device="cuda").softmax(1) * 1.5
         compare(expert, w1, w2, x, ids.view(m, 6), weights)

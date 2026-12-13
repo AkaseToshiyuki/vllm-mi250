@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import functools
+import os
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -38,7 +39,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV41SparseSWAMetadataBuilder,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import _ON_GFX950
+from vllm.platforms.rocm import _ON_GFX950, on_gfx90a
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.v1.attention.backend import (
@@ -348,8 +349,7 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
             return AttentionCGSupport.ALWAYS
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
-    # Keep fused multi-step decode disabled until update_draft_decode_metadata()
-    # also refreshes the ROCm-specific ragged SWA indices and indptrs.
+    # Other architectures keep the eager metadata rebuild.
     supports_draft_decode_metadata_update = False
 
     def __init__(self, *args, **kwargs):
@@ -371,6 +371,72 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
         )
         self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
             self.vllm_config.kv_transfer_config is not None
+        )
+        self.supports_draft_decode_metadata_update = (
+            os.getenv("MI250_DSV41_DRAFT_UPDATE") == "1"
+            and on_gfx90a()
+            and self.is_dspark
+            and self.window_size == 128
+            and self.pcp_size == 1
+            and self.vllm_config.parallel_config.decode_context_parallel_size == 1
+            and not self._use_aiter_sparse_mla
+        )
+
+    def update_draft_decode_metadata(self, metadata: DeepseekSparseSWAMetadata) -> None:
+        """Refresh both dense and ragged SWA views inside the draft graph."""
+        from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+        from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
+
+        rows = metadata.num_decode_tokens
+        if not rows:
+            return
+        assert isinstance(metadata, DeepseekV41ROCMAiterSparseSWAMetadata)
+        assert metadata.decode_swa_indices is not None
+        assert metadata.decode_swa_lens is not None
+        assert metadata.decode_swa_ragged_indices is not None
+        assert metadata.decode_swa_ragged_indptr is not None
+        assert metadata.token_to_req_indices is not None
+        assert metadata.is_valid_token is not None
+        assert metadata.query_start_loc is not None
+        assert metadata.seq_lens is not None
+        assert metadata.replay_start is not None
+        if rows <= swa_decode_meta.MAX_ROWS:
+            metadata.flashinfer_sparse_index_cache.clear()
+            compute_token_to_req_indices(
+                metadata.query_start_loc, metadata.token_to_req_indices, rows, rows
+            )
+            swa_decode_meta.launch(
+                metadata.slot_mapping,
+                metadata.is_valid_token,
+                metadata.decode_swa_indices,
+                self.decode_swa_lens,
+                metadata.decode_swa_ragged_indices,
+                metadata.decode_swa_ragged_indptr,
+                metadata.query_start_loc,
+                metadata.seq_lens,
+                metadata.token_to_req_indices,
+                metadata.block_table,
+                metadata.replay_start,
+                rows,
+                self.window_size,
+                self.block_size,
+                noncausal=metadata.decode_swa_width != self.window_size,
+            )
+            return
+
+        super().update_draft_decode_metadata(metadata)
+        self.decode_swa_lens[rows:].zero_()
+        ragged, indptr = build_ragged_indices_from_dense(
+            metadata.decode_swa_indices.reshape(rows, metadata.decode_swa_width),
+            metadata.decode_swa_lens,
+        )
+        _copy_ragged_to_graph_buffers(
+            ragged,
+            indptr,
+            metadata.decode_swa_ragged_indices,
+            metadata.decode_swa_ragged_indptr,
+            rows,
+            metadata.decode_swa_width,
         )
 
     def build(

@@ -26,6 +26,9 @@ On gfx942 and gfx950 with --monokernel
 (``ops.monokernel_cdna3_or_4()``), decode batches of up to MAX_ROWS rows,
 causal or the draft block, use it. Other batches take the rest of
 DeepseekV41ROCMAiterSparseSWAMetadataBuilder.build.
+On gfx90a, the optional DSpark metadata update uses launch() directly
+for at most MAX_ROWS rows. Initial builds still use the eager path.
+examples/mi250/check_replay.py compares graph updates with those builds.
 tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py compares it with the vLLM ops
 that it replaces.
 """

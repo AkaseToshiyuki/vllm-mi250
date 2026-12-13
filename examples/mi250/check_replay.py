@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise DSV4.1 host lookup, window gathers, and adaptive draft allocation."""
 
+import os
+import statistics
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -109,8 +112,133 @@ def check_drafts():
         print("DSpark budget", budget, "allocation", cap.tolist(), "PASS")
 
 
+def check_draft_update():
+    from vllm.models.deepseek_v41.amd.rocm import (
+        DeepseekV41ROCMAiterSparseSWAMetadataBuilder as Builder,
+    )
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
+    spec = SlidingWindowMLASpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=563200, hf_config=SimpleNamespace(sliding_window=128)
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=12, max_num_batched_tokens=1024),
+        speculative_config=SimpleNamespace(
+            use_dspark=lambda: True,
+            num_speculative_tokens=5,
+            max_num_new_slots_for_drafting=0,
+        ),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1
+        ),
+        kv_transfer_config=None,
+    )
+    with patch.dict(os.environ, MI250_DSV41_DRAFT_UPDATE="1"):
+        builder = Builder(spec, ["draft"], config, torch.device("cuda"))
+    assert builder.supports_draft_decode_metadata_update
+    for causal in (False, True):
+        for requests in (1, 4, 8, 12):
+            compare_metadata(builder, CommonAttentionMetadata, requests, causal)
+
+
+def compare_metadata(builder, common_cls, requests, causal):
+    step = 6 if causal else 5
+    rows = requests * step
+    cpu = torch.arange(requests + 1, dtype=torch.int32) * step
+    starts = cpu.cuda()
+    lens = torch.full((requests,), 563200, device="cuda", dtype=torch.int32)
+    table = torch.randint(1, 50000, (requests, 4400), device="cuda", dtype=torch.int32)
+    slots = torch.arange(rows, device="cuda")
+    replay = torch.zeros_like(lens)
+
+    def rebuild():
+        common = common_cls(
+            starts, cpu, lens, requests, rows, step, 563200, table, slots, causal=causal
+        )
+        return builder.build(0, common, replay_start=replay)
+
+    md = rebuild()
+    assert md.num_decode_tokens == rows
+    builder.update_draft_decode_metadata(md)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+        builder.update_draft_decode_metadata(md)
+
+    def snapshot(meta):
+        nnz = int(meta.decode_swa_ragged_indptr[-1])
+        return [
+            x.clone()
+            for x in (
+                meta.is_valid_token,
+                meta.token_to_req_indices,
+                meta.decode_swa_indices,
+                builder.decode_swa_lens,
+                meta.decode_swa_ragged_indices[:nnz],
+                meta.decode_swa_ragged_indptr,
+            )
+        ]
+
+    for end in (step, 129, 563200):
+        table.random_(1, 50000)
+        lens.fill_(end)
+        starts.copy_(cpu)
+        slots.fill_(1)
+        if end == 129:
+            slots[-1] = -1
+            if requests > 1:
+                starts[-2] = starts[-3]
+                starts[-1] = rows - step
+                slots[-step:] = -1
+        if causal:
+            replay.fill_(max(0, end - 57))
+        expected = snapshot(rebuild())
+        for t in (
+            md.token_to_req_indices,
+            md.decode_swa_indices,
+            builder.decode_swa_lens,
+            md.decode_swa_ragged_indices,
+            md.decode_swa_ragged_indptr,
+        ):
+            t.fill_(-99)
+        md.is_valid_token.logical_not_()
+        graph.replay()
+        for ref, got in zip(expected, snapshot(md)):
+            torch.testing.assert_close(ref, got, rtol=0, atol=0)
+
+    samples = [[], []]
+    for rep in range(5):
+        for i in (rep % 2, 1 - rep % 2):
+            fn = (rebuild, graph.replay)[i]
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            for _ in range(10):
+                fn()
+            end.record()
+            end.synchronize()
+            samples[i].append(start.elapsed_time(end) * 100)
+    old, new = map(statistics.median, samples)
+    print(
+        f"SWA {causal=} {rows=} PASS rebuild_us={old:.1f} replay_us={new:.1f}",
+        flush=True,
+    )
+
+
 if __name__ == "__main__":
     torch.manual_seed(1017)
     check_lookup()
     check_gather()
     check_drafts()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        check_draft_update()
+    stream.synchronize()

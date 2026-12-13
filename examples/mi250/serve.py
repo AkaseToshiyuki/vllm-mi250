@@ -21,7 +21,7 @@ PATCHES = {
         "d4af7350773a46bd7e88eea7ee8d90f1b819c7e37dbd6656df98efc7f93ac4a8"
     ),
     "model_executor/layers/fused_moe/experts/gpt_oss_triton_kernels_moe.py": (
-        "7787c0310e8ab502ff902b061b13bdc64d3f388ade172557fdc778e7217561d7"
+        "86b965d969e5fcbb8dbe34c67f3785827ab1c265c5e12fc792c56cf866e12810"
     ),
     "model_executor/layers/mhc.py": (
         "a50023de45590fdda588871d4603100289489d7184ea64ea870254ee335255da"
@@ -36,10 +36,16 @@ PATCHES = {
         "ed0e51e385bf53d54ac6707af8a4995b30572f31ca34e5ddca3a9acf5bb32acb"
     ),
     "models/deepseek_v41/amd/ops/mxfp4_gfx90a.py": (
-        "633dd3425bb7ebec4cef9c4d950dc1e93ae365ca968ce202084c40ff8a16af39"
+        "495b660fddadec3ff29b1cb402cb301103a8535eabca41babdee2098f9c12fbf"
+    ),
+    "models/deepseek_v41/amd/ops/swa_decode_meta.py": (
+        "52199f1ab5010fded4f18889aa146aa7d78d4511c2ad2a330cc22597f181b8f0"
+    ),
+    "models/deepseek_v41/amd/rocm.py": (
+        "4d1aede3c891248490a374b64d881c864dd14d1bd599fca37111d65feb43f969"
     ),
     "v1/attention/ops/rocm_aiter_mla_sparse.py": (
-        "da9a717d7fd49c0fc1d46dbee4774ad1533af5c65d1a051452c1fce36098f144"
+        "41a30a756861fe47100757ca2e107843ac34b547aca41a998ffee2f5f383151f"
     ),
 }
 
@@ -143,7 +149,26 @@ def main():
         action="store_true",
         help="Try the gfx90a routed GEMV on small decode batches",
     )
+    parser.add_argument(
+        "--candidate-index",
+        action="store_true",
+        help="Score selected 8-token blocks on long-context FP8 decode consumers",
+    )
+    parser.add_argument(
+        "--grouped-experts",
+        action="store_true",
+        help="Group local EP8 routes in batches of 64 to 1024 rows",
+    )
+    parser.add_argument(
+        "--draft-update",
+        action="store_true",
+        help="Refresh sliding-window metadata in DSpark decode graphs",
+    )
     a = parser.parse_args()
+    if a.draft_update and not a.dspark:
+        parser.error("--draft-update requires --dspark")
+    if a.candidate_index and not a.long_context:
+        parser.error("--candidate-index requires --long-context")
     root = a.model.expanduser().resolve()
     if not a.check:
         check_files(root)
@@ -172,6 +197,9 @@ def main():
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ["MI250_DSV41_MHC"] = "1"
     os.environ["MI250_DSV41_W4A16"] = "1" if a.experimental_w4a16 else "0"
+    os.environ["MI250_DSV41_CANDIDATES"] = "1" if a.candidate_index else "0"
+    os.environ["MI250_DSV41_GROUPED"] = "1" if a.grouped_experts else "0"
+    os.environ["MI250_DSV41_DRAFT_UPDATE"] = "1" if a.draft_update else "0"
     if a.dspark:
         os.environ["VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN"] = "1024"
     import torch
