@@ -68,11 +68,24 @@ def mhc_pre_delayed_torch(
         for _ in range(sinkhorn_repeat - 1):
             comb = comb / (comb.sum(dim=-1, keepdim=True) + hc_sinkhorn_eps)
             comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
-    layer_input = (
-        residual[:, 0]
-        if pre_mix is None
-        else (pre_mix.unsqueeze(-1) * residual.float()).sum(dim=1).to(residual.dtype)
-    )
+    if pre_mix is None:
+        layer_input = residual[:, 0]
+    elif (
+        fast
+        and residual.is_contiguous()
+        and residual.dtype == torch.bfloat16
+        and pre_mix.shape == residual.shape[:2]
+        and pre_mix.is_contiguous()
+        and pre_mix.device == residual.device
+        and pre_mix.dtype == torch.float32
+    ):
+        from vllm.models.deepseek_v41.amd.ops.mhc_gfx90a import collapse
+
+        layer_input = collapse(residual, pre_mix)
+    else:
+        layer_input = (
+            (pre_mix.unsqueeze(-1) * residual.float()).sum(dim=1).to(residual.dtype)
+        )
     return post.unsqueeze(-1), comb, layer_input, pre
 
 

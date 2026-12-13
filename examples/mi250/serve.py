@@ -15,35 +15,86 @@ from pathlib import Path
 MODEL = "DeepSeek-V4.1-Flash-1017"
 ARCH = "DeepseekV41ForCausalLM"
 TP = 8
-PROFILE = [
-    "--max-model-len",
-    "4096",
-    "--max-num-seqs",
-    "1",
-    "--max-num-batched-tokens",
-    "1024",
-    "--enable-expert-parallel",
-    "--engram-config",
-    '{"cpu_offload":true}',
-    "--enforce-eager",
-    "--kv-cache-memory-bytes",
-    "1073741824",
-    "--language-model-only",
-    "--reasoning-parser",
-    "deepseek_v41",
-    "--tool-call-parser",
-    "deepseek_v41",
-    "--kernel-config.enable_jit_warmup=False",
-]
 PATCHES = {
     "_aiter_ops.py": "1b845957cd062b7c85aeeccc4e0e2a3e70d9fb82cb2fd012ddca821d2b9cbaf3",
-    "model_executor/kernels/mhc/torch.py": "6926b51b9d8c57404dc4f5dc975f729272cfb7164403b536cc49892d6a39dc9d",
-    "model_executor/layers/mhc.py": "a50023de45590fdda588871d4603100289489d7184ea64ea870254ee335255da",
-    "model_executor/layers/sparse_attn_indexer.py": "cb65d14f8f1f9ed009d29b8e452bcf9238afceacb4440873db16449da98eafdf",
-    "models/deepseek_v41/amd/ops/index_prefill_cdna2.py": "fab933174fe34de6348e6ea90d0ad62b78f8a7bd12d7ebbe21d5b9e3f455ba07",
-    "models/deepseek_v41/amd/ops/mhc_gfx90a.py": "df0055f532b9fd5ef0e5f5cce068a765ed2345a041099b6bfe8f7597c4949d9b",
-    "v1/attention/ops/rocm_aiter_mla_sparse.py": "da9a717d7fd49c0fc1d46dbee4774ad1533af5c65d1a051452c1fce36098f144",
+    "model_executor/kernels/mhc/torch.py": (
+        "d4af7350773a46bd7e88eea7ee8d90f1b819c7e37dbd6656df98efc7f93ac4a8"
+    ),
+    "model_executor/layers/fused_moe/experts/gpt_oss_triton_kernels_moe.py": (
+        "7787c0310e8ab502ff902b061b13bdc64d3f388ade172557fdc778e7217561d7"
+    ),
+    "model_executor/layers/mhc.py": (
+        "a50023de45590fdda588871d4603100289489d7184ea64ea870254ee335255da"
+    ),
+    "model_executor/layers/sparse_attn_indexer.py": (
+        "cb65d14f8f1f9ed009d29b8e452bcf9238afceacb4440873db16449da98eafdf"
+    ),
+    "models/deepseek_v41/amd/ops/index_prefill_cdna2.py": (
+        "fab933174fe34de6348e6ea90d0ad62b78f8a7bd12d7ebbe21d5b9e3f455ba07"
+    ),
+    "models/deepseek_v41/amd/ops/mhc_gfx90a.py": (
+        "ed0e51e385bf53d54ac6707af8a4995b30572f31ca34e5ddca3a9acf5bb32acb"
+    ),
+    "models/deepseek_v41/amd/ops/mxfp4_gfx90a.py": (
+        "633dd3425bb7ebec4cef9c4d950dc1e93ae365ca968ce202084c40ff8a16af39"
+    ),
+    "v1/attention/ops/rocm_aiter_mla_sparse.py": (
+        "da9a717d7fd49c0fc1d46dbee4774ad1533af5c65d1a051452c1fce36098f144"
+    ),
 }
+
+
+def profile(long_context, dspark):
+    args = [
+        "--max-model-len",
+        "563200" if long_context else "4096",
+        "--max-num-batched-tokens",
+        "1024",
+        "--enable-expert-parallel",
+        "--engram-config",
+        '{"cpu_offload":true}',
+        "--language-model-only",
+        "--reasoning-parser",
+        "deepseek_v41",
+        "--tool-call-parser",
+        "deepseek_v41",
+        "--kernel-config.enable_jit_warmup=False",
+    ]
+    if long_context:
+        args.extend(["--max-num-seqs", "12", "--gpu-memory-utilization", "0.93"])
+    else:
+        args.extend(
+            [
+                "--max-num-seqs",
+                "2" if dspark else "1",
+                "--kv-cache-memory-bytes",
+                "1073741824",
+            ]
+        )
+    if dspark:
+        sizes = [1, 2, 3, 4, 6, 8, 10, 12] if long_context else [1, 2]
+        compilation = {
+            "mode": 0,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "decode_cudagraph_capture_request_sizes": sizes,
+        }
+        speculative = {
+            "method": "dspark",
+            "num_speculative_tokens": 5,
+            "draft_sample_method": "probabilistic",
+            "enable_adaptive_verification": True,
+        }
+        args.extend(
+            [
+                "--compilation-config",
+                json.dumps(compilation),
+                "--speculative-config",
+                json.dumps(speculative),
+            ]
+        )
+    else:
+        args.append("--enforce-eager")
+    return args
 
 
 def check_files(root):
@@ -77,9 +128,25 @@ def main():
     parser.add_argument("--model", type=Path, default=Path.home() / MODEL)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--check", action="store_true", help="Validate without serving")
+    parser.add_argument(
+        "--long-context",
+        action="store_true",
+        help="Plan for 563200 tokens per sequence, 12 slots and a 93%% GPU budget",
+    )
+    parser.add_argument(
+        "--dspark",
+        action="store_true",
+        help="Enable adaptive DSpark verification and decode graphs",
+    )
+    parser.add_argument(
+        "--experimental-w4a16",
+        action="store_true",
+        help="Try the gfx90a routed GEMV on small decode batches",
+    )
     a = parser.parse_args()
     root = a.model.expanduser().resolve()
-    check_files(root)
+    if not a.check:
+        check_files(root)
     if not 1 <= a.port <= 65535:
         parser.error("invalid port")
     if not a.check and not os.getenv("VLLM_API_KEY", "").strip():
@@ -104,12 +171,16 @@ def main():
     )
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ["MI250_DSV41_MHC"] = "1"
+    os.environ["MI250_DSV41_W4A16"] = "1" if a.experimental_w4a16 else "0"
+    if a.dspark:
+        os.environ["VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN"] = "1024"
     import torch
 
     count = torch.cuda.device_count()
     if count != TP or not torch.version.hip:
         sys.exit(
-            f"Need exactly {TP} visible ROCm GCDs, found {count}. Set ROCR_VISIBLE_DEVICES."
+            f"Need exactly {TP} visible ROCm GCDs, found {count}. "
+            "Set ROCR_VISIBLE_DEVICES."
         )
     for rank in range(TP):
         if not torch.cuda.get_device_properties(rank).gcnArchName.startswith("gfx90a"):
@@ -130,7 +201,7 @@ def main():
         "--distributed-executor-backend",
         "mp",
         "--enable-auto-tool-choice",
-        *PROFILE,
+        *profile(a.long_context, a.dspark),
     ]
     if a.check:
         from vllm.entrypoints.cli.serve import ServeSubcommand
@@ -143,8 +214,10 @@ def main():
         parsed.model = str(root)
         cmd.validate(parsed)
         print(
-            f"PASS: {MODEL}, TP{TP}, {len(PATCHES)} patch files, CLI syntax. No model loaded."
+            f"Validated TP{TP}, {len(PATCHES)} patch files and CLI syntax", flush=True
         )
+        check_files(root)
+        print(f"PASS: {MODEL} preflight")
         return
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", a.port))

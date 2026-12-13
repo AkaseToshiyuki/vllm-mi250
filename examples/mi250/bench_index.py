@@ -51,6 +51,41 @@ def check(label, ref, fast, end):
     )
 
 
+def check_verification(q, k, w, scale, cache, table, page):
+    # Verify both layouts accepted by the speculative decoding caller. Only
+    # the in-range prefix of the output workspace is defined by this op.
+    table = torch.cat((table, table.flip(1)))
+    n = k.shape[0]
+    indices = (
+        table.long()[:, :, None] * page + torch.arange(page, device="cuda")
+    ).reshape(2, n)
+    query = q[:12].view(2, 6, 32, 128)
+    for per_row in (True, False):
+        lengths = torch.tensor(
+            [[0, 1, 15, 16, 31, 32], [63, 64, 127, 512, n - 1, n]]
+            if per_row
+            else [4, n],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        logits = ops.rocm_fp8_paged_mqa_logits(
+            query, cache, w[:12], lengths, table, None, n, compress_ratio=2
+        )
+        for row in range(12):
+            b, t = divmod(row, 6)
+            end = int(lengths[b, t]) if per_row else max(int(lengths[b]) - 5 + t, 0)
+            if not end:
+                continue
+            ids = indices[b, :end]
+            expected = ((k.float()[ids] @ q[row].float().T).relu() * w[row]).sum(
+                1
+            ) * scale[ids, 0]
+            torch.testing.assert_close(
+                logits[row, :end], expected, rtol=1e-4, atol=1e-4
+            )
+    print("verification page", page, "per-row and per-sequence PASS", flush=True)
+
+
 @torch.inference_mode()
 def main():
     assert on_gfx90a()
@@ -84,10 +119,11 @@ def main():
         table = torch.randperm(p, dtype=torch.int32, device="cuda")[None, :]
         length = torch.tensor([[n - 7]], device="cuda", dtype=torch.int32)
         dec = (q[:1, None], cache.view(p, page, 1, -1), w[:1], length, table)
+        check_verification(q, k, w, scale, dec[1], table, page)
         check(
             f"decode page={page}",
-            lambda: ops.fp8_paged_mqa_logits_torch(*dec, n, shuffled=True),
-            lambda: ops.rocm_fp8_paged_mqa_logits(*dec, None, n),
+            lambda dec=dec: ops.fp8_paged_mqa_logits_torch(*dec, n, shuffled=True),
+            lambda dec=dec: ops.rocm_fp8_paged_mqa_logits(*dec, None, n),
             n - 7,
         )
 

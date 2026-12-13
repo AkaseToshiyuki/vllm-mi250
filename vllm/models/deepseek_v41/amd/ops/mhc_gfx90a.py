@@ -54,3 +54,24 @@ def gates(mixes, scale, base, pre_eps, eps, post_mult):
             enable_fp_fusion=False,
         )
     return pre, post, comb
+
+
+@triton.jit
+def _collapse(Residual, Carry, Out, BLOCK: tl.constexpr):
+    row = tl.program_id(1)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    acc = tl.full((BLOCK,), 0.0, tl.float32)
+    for h in tl.static_range(4):
+        src = tl.load(Residual + (4 * row + h) * 5120 + i).to(tl.float32)
+        acc += src * tl.load(Carry + 4 * row + h)
+    tl.store(Out + row * 5120 + i, acc)
+
+
+def collapse(residual, carry):
+    """Avoid two full [tokens, 4, 5120] FP32 temporaries in delayed mHC."""
+    out = residual.new_empty((residual.shape[0], 5120))
+    with torch.cuda.device(residual.device):
+        _collapse[(20, residual.shape[0])](
+            residual, carry, out, 256, num_warps=2, enable_fp_fusion=False
+        )
+    return out

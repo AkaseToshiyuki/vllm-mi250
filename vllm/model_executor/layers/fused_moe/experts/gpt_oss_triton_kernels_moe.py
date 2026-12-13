@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import functools
+import os
 
 import torch
 
@@ -36,6 +37,7 @@ from vllm.utils.import_utils import get_triton_kernels_version, has_triton_kerne
 from ..utils import swiglu_limit_func
 
 logger = init_logger(__name__)
+_USE_DSV41_GEMV = os.getenv("MI250_DSV41_W4A16") == "1"
 
 
 def _triton_kernel_moe_supports_current_device() -> bool:
@@ -1295,6 +1297,35 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
         local_num_experts = w1.shape[0]
         if global_num_experts == -1:
             global_num_experts = local_num_experts
+
+        if (
+            _USE_DSV41_GEMV
+            and triton_kernels_version == "3.8"
+            and global_num_experts == 384
+            and local_num_experts == 48
+            and hidden_states.size(0) <= 6
+            and activation == MoEActivation.SILU
+            and self._lora_context is None
+            and not apply_router_weight_on_input
+            and a1q_scale is None
+            and a2_scale is None
+            and current_platform.is_rocm()
+        ):
+            from vllm.models.deepseek_v41.amd.ops.mxfp4_gfx90a import try_routed_gemv
+
+            if try_routed_gemv(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                quant_config,
+                self.activation,
+                activation,
+            ):
+                logger.info_once("Using gfx90a DeepSeek V4.1 routed W4A16 GEMV")
+                return
 
         routing_data, gather_indx, scatter_indx = self._make_routing_data(
             topk_ids, topk_weights, local_num_experts
