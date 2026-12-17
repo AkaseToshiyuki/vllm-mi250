@@ -64,3 +64,41 @@ in stream event gap was −0.64%. The experiment did not meet the requirement
 for a throughput win on a majority of repeated workloads. It remains a
 benchmark only. Fixed checks matched 147 general and 81 Chinese positions
 with equal observed log probabilities. One free-text answer varied.
+
+## R63 – exact mHC normalization and input tokenization
+
+These standalone checks use the 1214 runtime and weights. Neither benchmark
+alters the serving configuration. Run on an idle gfx90a with the vLLM ROCm
+environment active. The CPU benchmark sets its thread count in its own process.
+
+```bash
+src=benchmarks/kernels/mi250
+libdir=$(mktemp -d)
+/opt/rocm/bin/hipcc -O3 -ffp-contract=off -fno-fast-math --offload-arch=gfx90a \
+    -shared -fPIC "$src/norm63.hip" -o "$libdir/norm63.so"
+HIP_VISIBLE_DEVICES=0 python "$src/bench_mhc.py" --model "$model" \
+    --runtime "$out" --library "$libdir/norm63.so"
+python "$src/bench_tokenize.py" --model "$model" --runtime "$out"
+```
+
+The mHC check rotates both projection matrices for each of 40 backbone
+layers using synthetic BF16 residuals. It keeps the FP32 matrix product,
+mean reduction and Sinkhorn implementation. A Triton kernel writes the
+expanded input and squared input together. A HIP kernel computes a reciprocal
+root in double precision after adding epsilon in FP32, rounds it to FP32
+and scales the 24 projected columns. Native gfx90a rsqrtf failed the bitwise
+comparison on the reference stack. Revalidate with the local compiler and
+PyTorch version before using a new build.
+
+The packaged check on one GCD matched 5,448,960 FP32 mix values and as many
+gate values bit for bit. The median reduction in local time over nine row
+counts was 11.48%. For 64 rows the time for the full rotation was 5.300 ms
+versus 4.533 ms. These figures cover normalization, projection and gates only.
+
+The CPU check splits ordinary text at boundaries already isolated by the
+first two pre-tokenizer stages and preserves the special spans. It compares
+the release encoder against fast batch encoding with 12 CPU threads. The
+test set includes numeric, Chinese, mixed-script and unsplittable text.
+Production integration would need a bounded worker pool, fork safety,
+an explicit fallback for unsupported tokenizer configurations and media
+and tool regression coverage. No end-to-end gain is claimed for either path.
