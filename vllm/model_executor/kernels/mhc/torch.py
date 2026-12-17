@@ -23,8 +23,27 @@ def mhc_pre_delayed_torch(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reference for mHC pre using coefficients from the previous sublayer."""
     hc_mult = residual.shape[1]
-    x = (residual.flatten(1) if x is None else x).float()
-    mixes = (x @ fn.t()) * torch.rsqrt(x.square().mean(-1, keepdim=True) + rms_eps)
+    x = residual.flatten(1) if x is None else x
+    exact = False
+    if _USE_DSV41_GATES and torch.version.hip and x.is_cuda:
+        from vllm.platforms.rocm import on_gfx90a
+
+        exact = (
+            on_gfx90a()
+            and x.ndim == 2 and 0 < x.shape[0] <= 2048
+            and x.shape[1] == 20480 and x.dtype == torch.bfloat16
+            and x.is_contiguous() and rms_eps == 1.0e-20
+            and fn.shape == (24, 20480) and fn.dtype == torch.float32
+            and fn.device == x.device and fn.is_contiguous()
+            and not torch.is_grad_enabled()
+        )
+    if exact:
+        from vllm.models.deepseek_v41.amd.ops.mhc64 import project
+
+        mixes = project(x, fn, rms_eps)
+    else:
+        x = x.float()
+        mixes = (x @ fn.t()) * torch.rsqrt(x.square().mean(-1, keepdim=True) + rms_eps)
     fast = False
     if _USE_DSV41_GATES and torch.version.hip and residual.is_cuda:
         from vllm.platforms.rocm import on_gfx90a

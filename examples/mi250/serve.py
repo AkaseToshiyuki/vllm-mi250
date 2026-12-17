@@ -15,9 +15,14 @@ from pathlib import Path
 MODEL = "DeepSeek-V4.1-Flash-1214"
 ARCH = "DeepseekV41ForCausalLM"
 TP = 8
+os.environ.setdefault("RAYON_NUM_THREADS", "12")
 PATCHES = {
+    "models/deepseek_v41/amd/ops/mhc64.py": "7ec069355b8ba77efa98f8586bef004ed225b8f1a819ceea2dea0f20cbcbcffb",
+    "models/deepseek_v41/amd/ops/norm64.hip": "402448d8b37ec3b5cf7a8f5e68d4611134d60d9e8960323a0392ab438683a004",
+    "models/deepseek_v41/amd/ops/libnorm64.so": "d84c1da595ef3fccc8656912e70cee9d6e26f0cec1716f2acf8526585231975c",
+    "tokenizers/encode65.py": "749900a7bcd15af92c54e69140632be5dcc118a2c90c57949c885c6391d62365",
     "tokenizers/mi250_ds1214_encoding.py": "bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f",
-    "tokenizers/mi250_ds1214_bridge.py": "9efe152bdfafe34e1e18d3d425655a64aa02ca181853f35dab4569ce07977c00",
+    "tokenizers/mi250_ds1214_bridge.py": "2e59a8138033ad7cb7cb38544682f63bd62c143d8db01967d7e84d157cd693fd",
     "tokenizers/deepseek_v41.py": "f7e43e4f63dcd733edfb667b389b04ffa61404378908b4bdd6f595ec32c706f6",
     "models/deepseek_v41/amd/ops/liblarge56.so": "1b55b3b92f97c4569bba808dc0d7f9d42cd1a662cce73f5e3705f6c22be6eca2",
     "models/deepseek_v41/amd/ops/large56.hip": "010ddd87b791189bc24838592321e755c76578506b0b0c3beb3049ee07ac8c87",
@@ -48,7 +53,7 @@ PATCHES = {
     ),
     "_aiter_ops.py": "1b845957cd062b7c85aeeccc4e0e2a3e70d9fb82cb2fd012ddca821d2b9cbaf3",
     "model_executor/kernels/mhc/torch.py": (
-        "e9f10b696ce5509f89dd05cdcfe29f16b12a537f19ef9f3f7df9a39975cad817"
+        "9eb41705063f52d5b278b30900913bb5eb8f57978781b7fce2109c56ce44d648"
     ),
     "model_executor/layers/fused_moe/experts/gpt_oss_triton_kernels_moe.py": (
         "63d65a69aa1151068437cf3ab589f4e6dbda443dc9545b8e04b5b997fef4c052"
@@ -118,7 +123,7 @@ def profile(long_context, dspark, max_images=64):
         }
         speculative = {
             "method": "dspark",
-            "num_speculative_tokens": 7,
+            "num_speculative_tokens": 5,
             "draft_sample_method": "probabilistic",
             "enable_adaptive_verification": True,
         }

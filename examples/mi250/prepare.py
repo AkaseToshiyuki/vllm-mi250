@@ -34,9 +34,13 @@ def copy_checked(src: Path, dst: Path, expected: str) -> None:
 
 def compile_hip(src: Path, out: Path) -> str:
     hipcc = os.environ.get("HIPCC", "/opt/rocm/bin/hipcc")
+    flags = []
+    if src.name == "norm64.hip":
+        flags = ["-ffp-contract=off", "-fno-fast-math"]
     subprocess.run(
         [
             hipcc,
+            *flags,
             "-O3",
             "-std=c++17",
             "-fPIC",

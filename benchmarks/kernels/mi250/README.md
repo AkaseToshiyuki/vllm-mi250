@@ -2,8 +2,9 @@
 
 The HIP experiment in this directory is isolated from model dispatch.
 The default launcher uses the calibrated projection and router kernels.
-All numbers below come from one MI250 host, one process group of eight
-GCDs, TP8, EP8, the 1214 weights, and adaptive DSpark with up to 7 drafts.
+The original serving measurements through R63 used one MI250 host, one
+group of eight GCDs, TP8, EP8, the 1214 weights, and up to seven drafts.
+The R64–R69 comparison below uses five throughout.
 Use the [runtime build](../../../MI250.md) for this branch.
 
 ## Separate output content from compute time
@@ -99,6 +100,51 @@ The CPU check splits ordinary text at boundaries already isolated by the
 first two pre-tokenizer stages and preserves the special spans. It compares
 the release encoder against fast batch encoding with 12 CPU threads. The
 test set includes numeric, Chinese, mixed-script and unsplittable text.
-Production integration would need a bounded worker pool, fork safety,
-an explicit fallback for unsupported tokenizer configurations and media
-and tool regression coverage. No end-to-end gain is claimed for either path.
+R63 measured these paths separately. See the integrated comparison below.
+
+## R64–R69 serving comparison
+
+Both builds used the same 1214 checkpoint, TP8/EP8, five DSpark draft tokens,
+adaptive verification, identical capture sizes and identical cache policy.
+The deployed changes combine mHC expansion and squaring, fuse RMS rescaling
+and batch long input encoding. Both runs used real weights and synthetic
+requests on one isolated MI250 node. Each entry averages two runs per build
+with temperature zero, fixed output length, seed 317 and thinking disabled.
+Long requests share a 204,672-token prefix within each suite. The staggered
+test spreads 12 short requests by 175 ms. All other arrivals are synchronous.
+
+Decode TPS excludes the first event of each request and divides remaining
+tokens by the time from earliest first event to latest finish. TTFT is the
+mean of the per-run medians. The short runs show sampling and timing noise.
+
+| Workload | Baseline TPS | Candidate TPS | Baseline TTFT ms | Candidate TTFT ms |
+| --- | ---: | ---: | ---: | ---: |
+| one | 104.3 | 106.7 | 177 | 179 |
+| short_zh | 74.1 | 79.1 | 178 | 176 |
+| four | 265.5 | 266.6 | 438 | 367 |
+| multi | 628.2 | 645.5 | 401 | 405 |
+| cold | 142.1 | 145.2 | 31933 | 30926 |
+| hot | 150.4 | 147.2 | 798 | 396 |
+| long_zh | 71.3 | 74.4 | 813 | 409 |
+| long_eng | 67.2 | 73.3 | 816 | 413 |
+| long_zh2 | 71.8 | 69.7 | 792 | 399 |
+| long_code | 115.7 | 118.6 | 809 | 396 |
+| long_mix4 | 194.6 | 193.4 | 2762 | 1091 |
+| code12 | 431.4 | 489.9 | 7958 | 2081 |
+| zh12 | 322.5 | 341.2 | 7983 | 1676 |
+| gradual12 | 506.7 | 506.6 | 282 | 290 |
+
+Across 80 real mHC matrices and 15 batch sizes, all 15,632,640 measured
+projection and gate outputs matched the reference bits. The integrated
+service matched 147 fixed general and 81 Chinese top choices and recorded
+log probabilities. Six of eight free-form Chinese completions were identical.
+Tool dispatch, images, video, input limits, cold/hot retrieval and two
+12-request isolation runs passed. The longest tested inputs were around
+205k tokens. No full-capacity or extended soak result is implied.
+
+The extra MXFP4 load stages, split reductions, delayed linear unpack and
+alternate indexing and gather kernels remain outside the serving path.
+Splitting the producer and peer reduction into two chunks cost more than it
+hid. The original top-k selector also changed order on identical input and
+selected different equal-scoring IDs under all-way ties. Score equality alone
+does not establish identical downstream behavior.

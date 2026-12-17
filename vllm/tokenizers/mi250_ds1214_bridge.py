@@ -49,7 +49,11 @@ def render1214(self,conversation,order,kwargs,thinking,effort):
             raw=native._Prompt(raw[:a],raw.special_spans[:-2])
     if not kwargs.get('tokenize',True):
         return raw
-    ids=native.tokenize_prompt(raw,self)
+    if not slots and len(raw) >= 32768:
+        from .encode65 import encode_long
+        ids = encode_long(raw, self, native)
+    else:
+        ids = native.tokenize_prompt(raw, self)
     limit=kwargs.get('max_length')
     if kwargs.get('truncation') and limit is not None and 0<int(limit)<len(ids):
         ids=ids[-int(limit):] if self.truncation_side=='left' else ids[:int(limit)]
