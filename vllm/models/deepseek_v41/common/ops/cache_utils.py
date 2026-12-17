@@ -581,6 +581,17 @@ def dequantize_and_gather_k_cache_triton(
     max_gather_len: int | None = None,
 ) -> None:
     num_reqs = seq_lens.shape[0]
+    if current_platform.is_rocm() and out.is_cuda:
+        from vllm.platforms.rocm import on_gfx90a
+
+        if on_gfx90a():
+            from vllm.models.deepseek_v41.amd.ops.gather70 import gather
+
+            if gather(
+                out, k_cache, seq_lens, gather_lens, block_table, block_size,
+                offset, use_fnuz
+            ):
+                return
     NUM_WORKERS = 128
     if k_cache.shape[-1] == V41_NVFP4_BYTES_PER_TOKEN:
         # One tile per worker up to the cap: the free width of ``out`` bounds

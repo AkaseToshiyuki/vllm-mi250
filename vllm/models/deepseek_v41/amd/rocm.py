@@ -1395,42 +1395,63 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         for chunk_start, chunk_end, chunk_N, chunk_M in chunk_plan:
             chunk_size = chunk_end - chunk_start
             kv = kv_rows[: chunk_size * chunk_M].view(chunk_size, chunk_M, -1)
-            if not swa_only:
-                assert attn_metadata is not None
-                assert compressed_k_cache is not None
-                block_table = attn_metadata.block_table[num_decodes:]
-                # compressed_k_cache is OCP on every platform (Triton encoder).
-                dequantize_and_gather_k_cache(
-                    kv[:chunk_size],
-                    compressed_k_cache,
-                    seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
-                    gather_lens=None,
-                    block_table=block_table[chunk_start:chunk_end],
-                    block_size=attn_metadata.block_size // self.compress_ratio,
-                    offset=0,
-                    use_fnuz=False,
-                    max_gather_len=int(seq_lens_cpu[chunk_start:chunk_end].max())
-                    // self.compress_ratio,
-                )
-
-            swa_block_table = swa_metadata.block_table[num_decodes:]
-            dequantize_and_gather_k_cache(
-                kv[:chunk_size],
-                swa_k_cache,
-                seq_lens=seq_lens[chunk_start:chunk_end],
-                gather_lens=gather_lens[chunk_start:chunk_end],
-                block_table=swa_block_table[chunk_start:chunk_end],
-                block_size=swa_metadata.block_size,
-                offset=chunk_N,
-                use_fnuz=current_platform.is_fp8_fnuz(),
-            )
-
             query_start = (
                 query_start_loc_cpu[num_decodes + chunk_start] - prefill_token_base
             )
             query_end = (
                 query_start_loc_cpu[num_decodes + chunk_end] - prefill_token_base
             )
+
+
+            sparse_mode = -1
+            if (not swa_only and on_gfx90a() and self.window_size == 128
+                    and self.nope_head_dim == 448 and self.rope_head_dim == 64
+                    and not current_platform.is_fp8_fnuz()):
+                from .ops import sparse78
+
+                assert attn_metadata is not None and compressed_k_cache is not None
+                bank = slice(num_decodes + chunk_start, num_decodes + chunk_end)
+                pages = (
+                    compressed_k_cache, swa_k_cache, attn_metadata.block_table[bank],
+                    swa_metadata.block_table[bank], seq_lens[chunk_start:chunk_end],
+                    gather_lens[chunk_start:chunk_end],
+                    attn_metadata.block_size // self.compress_ratio,
+                    swa_metadata.block_size, chunk_M, chunk_N,
+                )
+                sparse_mode = sparse78.choose(
+                    q[query_start:query_end], output[query_start:query_end],
+                    self.attn_sink, topk_indices[query_start:query_end], *pages
+                )
+            if sparse_mode <= 0:
+                if not swa_only:
+                    assert attn_metadata is not None
+                    assert compressed_k_cache is not None
+                    block_table = attn_metadata.block_table[num_decodes:]
+                    # compressed_k_cache is OCP on every platform (Triton encoder).
+                    dequantize_and_gather_k_cache(
+                        kv[:chunk_size],
+                        compressed_k_cache,
+                        seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
+                        gather_lens=None,
+                        block_table=block_table[chunk_start:chunk_end],
+                        block_size=attn_metadata.block_size // self.compress_ratio,
+                        offset=0,
+                        use_fnuz=False,
+                        max_gather_len=int(seq_lens_cpu[chunk_start:chunk_end].max())
+                        // self.compress_ratio,
+                    )
+
+                swa_block_table = swa_metadata.block_table[num_decodes:]
+                dequantize_and_gather_k_cache(
+                    kv[:chunk_size],
+                    swa_k_cache,
+                    seq_lens=seq_lens[chunk_start:chunk_end],
+                    gather_lens=gather_lens[chunk_start:chunk_end],
+                    block_table=swa_block_table[chunk_start:chunk_end],
+                    block_size=swa_metadata.block_size,
+                    offset=chunk_N,
+                    use_fnuz=current_platform.is_fp8_fnuz(),
+                )
 
             combined_indices, combined_lens = combine_topk_swa_indices(
                 topk_indices[query_start:query_end],
@@ -1445,6 +1466,13 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 chunk_M,
                 chunk_N,
             )
+            if sparse_mode >= 0:
+                sparse78.run(
+                    q[query_start:query_end], output[query_start:query_end],
+                    self.attn_sink, self.scale, combined_indices, combined_lens,
+                    kv, *pages, sparse_mode
+                )
+                continue
             rocm_sparse_attn_prefill(
                 q=q[query_start:query_end],
                 kv=kv.view(-1, 1, q.shape[-1]),

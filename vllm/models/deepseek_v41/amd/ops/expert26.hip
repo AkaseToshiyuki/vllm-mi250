@@ -83,7 +83,7 @@ void gem(const S4* __restrict__ x,const U4* __restrict__ w,const u* __restrict__
          h* __restrict__ y,u cap) {
 
     u wi=(blockIdx.x*blockDim.x+threadIdx.x)/64;
-    constexpr bool fast=UP && MT==1 && !TAIL && (TILED || SMALL45);
+    constexpr bool fast=(UP || !TILED) && MT==1 && !TAIL && (TILED || SMALL45);
 #if SCALAR45 || SMALL45
     if constexpr (fast && (SCALAR45 || !TILED)) wi=__builtin_amdgcn_readfirstlane(wi);
 #endif
@@ -218,7 +218,10 @@ extern "C" void run(hipStream_t st,const S4* x,const U4* w,const u* s,const int*
 #define LAUNCH(K,N,B,M,T) gem<K,N,B,M,T,2><<<((B && M==1 && (T || SMALL45))?cap*(N/32)/2:std::min(cap*(N/32)/2,20480)),128,0,st>>>(x,w,s,tok,gate,meta,y,cap)
 #define PAIR(M,T) if(up) { LAUNCH(5120,4608,true,M,T); }else{ LAUNCH(2304,5120,false,M,T); }
     switch(nt){
-        case 0: PAIR(1,false);break;
+        case 0:
+            if(up)gem<5120,4608,true,1,false,2><<<cap*144,64,0,st>>>(x,w,s,tok,gate,meta,y,cap);
+            else gem<2304,5120,false,1,false,2><<<cap*160,64,0,st>>>(x,w,s,tok,gate,meta,y,cap);
+            break;
         case 1: PAIR(1,true);break;
         case 2: {
             PAIR(2,true);

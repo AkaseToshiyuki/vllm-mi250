@@ -17,10 +17,13 @@ ARCH = "DeepseekV41ForCausalLM"
 TP = 8
 os.environ.setdefault("RAYON_NUM_THREADS", "12")
 PATCHES = {
+    "models/deepseek_v41/amd/ops/gather70.py": "99078b246c9fd64b70e3e589eff6f250bb7d4af1ff754422416676d4e14aee11",
+    "models/deepseek_v41/amd/ops/sparse78.py": "e268c5a2ffbf3d2fd0623230feea82f51659d5a77df28262f501a95a72ed05cc",
+    "models/deepseek_v41/common/ops/cache_utils.py": "2ed10ec8a8fa0141ee5e40cae0058a2aafcbaaf84e32481b5225e18552861a85",
     "models/deepseek_v41/amd/ops/mhc64.py": "7ec069355b8ba77efa98f8586bef004ed225b8f1a819ceea2dea0f20cbcbcffb",
     "models/deepseek_v41/amd/ops/norm64.hip": "402448d8b37ec3b5cf7a8f5e68d4611134d60d9e8960323a0392ab438683a004",
     "models/deepseek_v41/amd/ops/libnorm64.so": "d84c1da595ef3fccc8656912e70cee9d6e26f0cec1716f2acf8526585231975c",
-    "tokenizers/encode65.py": "749900a7bcd15af92c54e69140632be5dcc118a2c90c57949c885c6391d62365",
+    "tokenizers/encode65.py": "019c177c4f9daf60a53f37d3ec4b2bbc8f0d9ea0a492a1f635fda75e771a8d06",
     "tokenizers/mi250_ds1214_encoding.py": "bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f",
     "tokenizers/mi250_ds1214_bridge.py": "2e59a8138033ad7cb7cb38544682f63bd62c143d8db01967d7e84d157cd693fd",
     "tokenizers/deepseek_v41.py": "f7e43e4f63dcd733edfb667b389b04ffa61404378908b4bdd6f595ec32c706f6",
@@ -28,17 +31,17 @@ PATCHES = {
     "models/deepseek_v41/amd/ops/large56.hip": "010ddd87b791189bc24838592321e755c76578506b0b0c3beb3049ee07ac8c87",
     "models/deepseek_v41/amd/ops/liblinear48.so": "d49d2161854e87114ef0f8c157ba64970654aa51b4c695385735f09e2c359c1d",
     "models/deepseek_v41/amd/ops/linear48.hip": "9c81b9304306a5e291455865c1db7db349ebabe7ce47d30e7973cf9605b9a147",
-    "models/deepseek_v41/amd/ops/linear48.py": "13d6ddc893b953bf96ac02d96655039fa2f4bb801801679f092650968c801b4c",
+    "models/deepseek_v41/amd/ops/linear48.py": "70f40edda3c08f440fd4e8a5f7ee5348eef8c00dab9ab99a0b528c2258dc0efd",
     "model_executor/kernels/linear/mxfp8/emulation.py": "4bcbd12e568b7dbaf1b24c7f4393899c2fa8494232ab023ab5a5570b99a217cd",
     "renderers/deepseek_v4.py": "7f3a6b52bc5e8fca9f5c63fc186b90ce5d40128a7e68b790ddd73fa83f6252e6",
     "renderers/mi250_v41_media.py": "a7f15470340e28d21e71fac961b0547240c9b9d9b6cee72ced3dffa5c4534d7f",
     "distributed/device_communicators/cuda_communicator.py": "901a8e01fd8cedfb841a42f64f0f2dd410d29ed5cb6fd56b927826359202b4a5",
-    "models/deepseek_v41/amd/ops/xring.py": "3cfbbfad74fdc248fa6e7d0c17ef44602149d66c42991787914824461ec95423",
-    "models/deepseek_v41/amd/ops/xring.hip": "84fd59ad7c0d272e33932d9b2453cdf23e714cfe6ccb017c28e9018cd2e3f467",
-    "models/deepseek_v41/amd/ops/libxring.so": "522d18bef4e236fa53c421886e82db532a526de86a94363914cf9f94070559df",
+    "models/deepseek_v41/amd/ops/xring.py": "d10e7558c130057a83444f0c07ee67fb68e66c24507966d1749ee84eb2995055",
+    "models/deepseek_v41/amd/ops/xring.hip": "4931d5c861e75be2563a60f6175cda374e46210288d7f3cac0376923525b70d7",
+    "models/deepseek_v41/amd/ops/libxring.so": "414f7a025aacc97688bd393e0af4d9864b7602c0a126faba05e7f69d681959d1",
     "models/deepseek_v41/amd/ops/expert26.py": "fc210cd556867b91104ddf59f7c5a9506f710f9e88e32d43c170e5572cb1e439",
-    "models/deepseek_v41/amd/ops/libexpert26.so": "17f4c4a5909d8739a738b808c61f0ccd6914d1c1fb88cd1fc23fb1187c370567",
-    "models/deepseek_v41/amd/ops/expert26.hip": "527857e5585e0f4b899c453e63257ab0d7e27d600d79f7761b8fc892a4b80e69",
+    "models/deepseek_v41/amd/ops/libexpert26.so": "d6ba72fd029bf2b1f1064d2f23f2ab596ec2ed22098f87be9ea47412b6f728c1",
+    "models/deepseek_v41/amd/ops/expert26.hip": "c9e262a4f1d4630e2e6bc831eda7caa99402451931dc4c98f390762edd410989",
     "model_executor/layers/utils.py": (
         "2f773c9ecc479faf7db30f3afaab0f86b44655a51c62c54f1606c1ea5489dcb9"
     ),
@@ -77,7 +80,7 @@ PATCHES = {
         "52199f1ab5010fded4f18889aa146aa7d78d4511c2ad2a330cc22597f181b8f0"
     ),
     "models/deepseek_v41/amd/rocm.py": (
-        "b99384bf8456b8ac0e7d37a17ca7e282d227acafcee4e93300de5f3d7b5a4c77"
+        "3ebe1607ec8b6d8a641a603d04b7025600bdd8f02f5ffecc7f49f09fd90638ff"
     ),
     "v1/attention/ops/rocm_aiter_mla_sparse.py": (
         "1fb1837f4ef6c6ea180c9ddbd547a9b9eb7bb37311d7edb122f9ac6171aca097"
@@ -87,6 +90,7 @@ PATCHES = {
 
 def profile(long_context, dspark, max_images=64):
     args = [
+        "--renderer-num-workers", "8",
         "--max-model-len",
         "481280" if long_context else "4096",
         "--max-num-batched-tokens",

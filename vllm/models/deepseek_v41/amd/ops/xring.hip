@@ -7,8 +7,12 @@ using U=unsigned;
 constexpr U stride=128*5120/8;
 struct Mem { U4* p[8]; };
 extern "C" int allocate(void** ptr,hipIpcMemHandle_t* h) {
-    auto rc=hipExtMallocWithFlags(ptr,3ull*stride*sizeof(U4),hipDeviceMallocUncached);
+    auto rc=hipExtMallocWithFlags(ptr,3ull*stride*sizeof(U4)+4096,hipDeviceMallocUncached);
     if(rc!=hipSuccess) return int(rc);
+    rc=hipMemset((char*)*ptr+3ull*stride*sizeof(U4),0,4096);
+    if(rc!=hipSuccess){hipFree(*ptr);return int(rc);}
+    rc=hipDeviceSynchronize();
+    if(rc!=hipSuccess){hipFree(*ptr);return int(rc);}
     return int(hipIpcGetMemHandle(h,*ptr));
 }
 extern "C" int attach(void** out,hipIpcMemHandle_t* h) {
@@ -221,5 +225,39 @@ extern "C" int fan53(hipStream_t st,Mem* ptr,U rank,U4* buf,U sz,const unsigned 
     else if(stage==2)
         local53<<<(sz+127)/128,128,0,st>>>(*ptr,rank,buf,sz);
     else return -2;
+    return int(hipGetLastError());
+}
+
+// Per-rank point-to-point ready counters in disjoint fine-grained IPC memory.
+// One ordered TP communicator. Double mailbox generations make it impossible
+// to overwrite an unread signal: to advance by two a peer must have observed
+// the next generation from *every* rank. Never poll on a remote allocation.
+using Epoch = unsigned long long;
+__device__ __forceinline__ Epoch* mailbox78(Mem peers,U r) {
+    return reinterpret_cast<Epoch*>(peers.p[r]+3*stride);
+}
+__global__ void arrive78(Mem peers,U rank){
+    const U lane=threadIdx.x;
+    if(lane>=8)return;
+    auto mine=mailbox78(peers,rank);
+    const Epoch next=__hip_atomic_load(mine+256,__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT)+1;
+    const U slot=128*(next&1u);
+    // All producer stores are from a completed predecessor on this stream.
+    auto dest=mailbox78(peers,lane)+slot+rank*16;
+    __hip_atomic_store(dest,next,__ATOMIC_RELEASE,__HIP_MEMORY_SCOPE_SYSTEM);
+    asm volatile("s_waitcnt vmcnt(0)":::"memory");
+    const auto begun=clock64();
+    U tries=0;
+    while(__hip_atomic_load(mine+slot+lane*16,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM)!=next){
+        // Do not publish partial results after peer failure. Bound the wait.
+        if((++tries&4095u)==0 && clock64()-begun>48000000000ull) __builtin_trap();
+    }
+    // No divergent wave may update the local generation before other lanes
+    // have consumed the previous value. All active lanes form a single wave.
+    if(!lane)__hip_atomic_store(mine+256,next,__ATOMIC_RELEASE,__HIP_MEMORY_SCOPE_AGENT);
+}
+extern "C" int arrive(hipStream_t st, Mem* ptr, U rank){
+    if(rank>=8)return -1;
+    arrive78<<<1,64,0,st>>>(*ptr,rank);
     return int(hipGetLastError());
 }

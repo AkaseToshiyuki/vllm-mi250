@@ -123,7 +123,7 @@ def project(layer,x,ring=None):
     y=x.new_empty((m,5120))
     phase=ring.phase.data_ptr()
     _call(x,pw,ring.buffers[ring.rank],stream,table[m],phase)
-    ring.comm.all_reduce(ring.send,ring.ack,stream=stream)
+    ring.fence(stream)
     rc=lib.smallop(stream.cuda_stream,ring.buffers,ring.rank,y.data_ptr(),m*640,
                    ring.tables[m].data_ptr(),2 if m in ring.rotated else 1,phase)
     if rc:

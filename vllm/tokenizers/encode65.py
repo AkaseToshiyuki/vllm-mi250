@@ -5,6 +5,48 @@ import json
 import re
 from functools import lru_cache
 
+from concurrent.futures import Future
+from threading import Lock
+
+_pending = {}
+_gate = Lock()
+
+
+def _pieces(plain, texts):
+    # No worker waits while holding the lock. A claimant always completes
+    # its own batch before collecting results claimed by another worker.
+    # Key equality includes the immutable, pre-validated tokenizer instance.
+    own = {}
+    jobs = []
+    with _gate:
+        if len(_pending) + len(texts) <= 1024:
+            for text in texts:
+                key = (plain, text)
+                job = _pending.get(key)
+                if job is None:
+                    job = Future()
+                    _pending[key] = own[key] = job
+                jobs.append(job)
+    if not jobs:
+        return [x.ids for x in plain.encode_batch_fast(texts, add_special_tokens=False)]
+    if own:
+        try:
+            items = plain.encode_batch_fast([k[1] for k in own], add_special_tokens=False)
+            for job, item in zip(own.values(), items, strict=True):
+                job.set_result(item.ids)
+        except BaseException as exc:
+            for job in own.values():
+                if not job.done():
+                    job.set_exception(RuntimeError("Concurrent 1214 encoding failed"))
+            raise
+        finally:
+            with _gate:
+                for key in own:
+                    del _pending[key]
+    return [j.result() for j in jobs]
+
+
+
 _edge = re.compile(
     r"(?:[0-9](?=[\x00-\x2f\x3a-\x7f一-龥])|[一-龥](?=[\x00-\x7f，。！？、；：“”（）]))"
 )
@@ -85,14 +127,14 @@ def encode_long(prompt, tokenizer, native):
     if not pieces or len(pieces) > 4096:
         return native.tokenize_prompt(prompt, tokenizer)
     _notice()
-    encoded = plain.encode_batch_fast(pieces, add_special_tokens=False)
+    encoded = _pieces(plain, pieces)
     ids = []
     i = 0
     for pos, token in markers:
         while i < pos:
-            ids.extend(encoded[i].ids)
+            ids.extend(encoded[i])
             i += 1
         ids.append(token)
     for rest in encoded[i:]:
-        ids.extend(rest.ids)
+        ids.extend(rest)
     return ids

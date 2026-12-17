@@ -7,6 +7,8 @@ ptrs=P*8
 lib=C.CDLL(str(Path(__file__).with_name('libxring.so')))
 lib.op.argtypes=[P,P,I,P,I,P,I]
 lib.op.restype=I
+lib.arrive.argtypes = [P, P, I]
+lib.arrive.restype = I
 lib.fan53.argtypes=lib.op.argtypes
 lib.fan53.restype=I
 lib.smallop.argtypes=lib.op.argtypes+[P]
@@ -15,6 +17,7 @@ lib.allocate.argtypes=lib.attach.argtypes=[P,P]
 lib.release.argtypes=[P,I]
 class Ring:
     def __init__(self,comm,group):
+        self.fast=True
         self.group=group
         self.comm=comm
         self.rank=dist.get_rank(group)
@@ -95,6 +98,14 @@ class Ring:
             dist.all_reduce(mask,op=dist.ReduceOp.MIN,group=self.group)
             self.tables={m:t for (m,t),v in zip(self.tables.items(),mask.tolist()) if v}
 
+    def fence(self, stream):
+        if self.fast:
+            code = lib.arrive(stream.cuda_stream, self.buffers, self.rank)
+            if code:
+                raise RuntimeError("MI250 peer synchronization launch failed", code)
+        else:
+            self.comm.all_reduce(self.send,self.ack,stream=stream)
+
     def run(self,x,out,stream):
         st=stream.cuda_stream
         tab=self.tables[x.shape[0]].data_ptr()
@@ -103,12 +114,12 @@ class Ring:
             ph=self.phase.data_ptr()
             rc=lib.smallop(st,self.buffers,self.rank,x.data_ptr(),n,tab,0,ph)
             if rc:raise RuntimeError("snapshot",rc)
-            self.comm.all_reduce(self.send,self.ack,stream=stream)
+            self.fence(stream)
             rc=lib.smallop(st,self.buffers,self.rank,out.data_ptr(),n,tab,2 if x.shape[0] in self.rotated else 1,ph)
             if rc:raise RuntimeError("peer reduce",rc)
             return
         for stage in range(3):
-            if stage:self.comm.all_reduce(self.send,self.ack,stream=stream)
+            if stage:self.fence(stream)
             p=x if stage==0 else out
             if stage and x.shape[0] in (24,32,48,64,72,96,128):
                 rc=lib.fan53(st,self.buffers,self.rank,p.data_ptr(),n,tab,stage)

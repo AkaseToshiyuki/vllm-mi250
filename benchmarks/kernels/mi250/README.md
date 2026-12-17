@@ -194,3 +194,66 @@ gain of 1.21%. Only six workloads improved on more than half of their
 paired runs. The average of the per-run median times to first output for
 12 concurrent long Chinese requests rose from 1.37 to 1.93 seconds, with
 substantial variation across runs. The serving path remains at R69.
+
+## Final 1214 MI250 measurements (R78–R82, 2026-12-17)
+
+One node with eight gfx90a devices ran the baseline (R69) and final build
+in separate intervals. Both used TP8 with expert parallelism, 12 scheduler
+slots, 481,280 tokens per sequence, and DSpark fixed at five. No weights
+were changed. Each build produced 88,432 tokens in 203 timed requests,
+including the supplemental prefill checks. The 14 workloads below ran
+three times each with thinking off, temperature zero and fixed output
+budgets. Long follow-ups shared at least 204,672 cached tokens.
+
+| Workload | Baseline decode (tok/s) | Final decode (tok/s) | End-to-end gain |
+| --- | ---: | ---: | ---: |
+| Short code | 104.0 | 119.3 | 14.16% |
+| Short Chinese | 74.1 | 82.4 | 10.72% |
+| Short, four streams | 279.0 | 299.6 | 7.11% |
+| Short, 12 streams | 648.5 | 706.4 | 8.85% |
+| Cold retrieval | 144.2 | 158.7 | 4.22% |
+| Cached retrieval | 149.6 | 163.8 | 9.36% |
+| Long Chinese A | 74.0 | 82.6 | 11.25% |
+| Long English | 69.0 | 81.8 | 17.85% |
+| Long Chinese B | 75.1 | 80.9 | 7.26% |
+| Long code | 113.2 | 139.1 | 21.34% |
+| Long mixed, four streams | 202.4 | 212.1 | 5.25% |
+| Long code, 12 streams | 504.6 | 550.7 | 8.67% |
+| Long Chinese, 12 streams | 376.6 | 396.3 | 4.81% |
+| Staggered, 12 streams | 506.5 | 567.1 | 11.88% |
+
+Decode excludes the first event of each stream and measures the batch
+from its first output through its last. End-to-end throughput includes
+the initial wait. All 14 median throughputs improved and 41 of 42 paired
+runs improved. The median end-to-end gain was 9.10%. Median prefill for
+204,720 uncached tokens fell from 30.813 to 29.742 seconds. Concurrent
+long Chinese median first output rose from 1.443 to 1.810 seconds.
+Long code draft acceptance moved from 62.67% to 71.93%. Changes in
+generated continuations also affect throughput.
+
+- Eight-rank BF16 reduction retained its calibrated accumulation order.
+  A two-slot local mailbox replaced the acknowledgement collective on
+  eligible paths. It reduced median time by 43.61% over 38 sizes. There
+  were zero mismatches in 601 additional interleaved, delayed-rank calls.
+  A stalled peer can trigger a device trap after 48 billion clock ticks.
+  Device failure and extended soak were not tested.
+- Splitting W2 into column slices and overlapping reduction with subsequent
+  compute lost to the intact path in all 28 operator workloads. The median
+  penalty was 15.92%. The shipped tiny expert kernel uses one wave per
+  workgroup. The combined expert and synchronization path reduced median
+  time by 22.77% over 69 cases, 3.06% beyond the synchronization change.
+- Stable page compaction selects dense gather, direct paged attention or
+  staging of selected rows in the existing workspace. All 113,262,592
+  BF16 elements matched across 24 cases. Median time fell by 27.53%.
+  Run `python bench_sparse.py --smoke` with one visible gfx90a device
+  and the prepared package for a three-path check. Omit the flag for all
+  24 shapes. Use a standalone process on an idle device.
+- Eight renderer workers share only identical plain segments in flight.
+  No completed prompts are retained by this change.
+
+All 228 fixed positions matched in top choices and recorded log
+probabilities. Eight short Chinese texts matched verbatim. Long retrieval
+returned the correct identifier with punctuation and log probability
+differences. The final build also retrieved the marker at 479,743 tokens
+and after extending to 479,977 tokens. These tests do not establish
+determinism for arbitrary prompts or simultaneous full-context capacity.
