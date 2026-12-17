@@ -39,6 +39,9 @@ from ..utils import swiglu_limit_func
 logger = init_logger(__name__)
 _USE_DSV41_GEMV = os.getenv("MI250_DSV41_W4A16") == "1"
 _USE_DSV41_GROUPED = os.getenv("MI250_DSV41_GROUPED") == "1"
+_USE_DSV41_TILES = os.getenv("MI250_DSV41_TILES") == "1"
+_MI250_LOCAL_ACT = os.getenv("MI250_DSV41_LOCAL_ACT") == "1"
+_USE_DSV41_PACK = os.getenv("MI250_DSV41_PACK") == "1"
 
 
 def _triton_kernel_moe_supports_current_device() -> bool:
@@ -1189,6 +1192,17 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
     One use case for it is to inject LoRA modules on the activation and moe_sum.
     """
 
+    def process_weights_after_loading(self, layer):
+        super().process_weights_after_loading(layer)
+        self._mi250_w4 = None
+        if os.environ.get("MI250_DSV41_EXPERT26") == "1" and _USE_DSV41_PACK:
+            from vllm.models.deepseek_v41.amd.ops.expert26 import prepare
+            self._mi250_w4 = prepare(
+                layer.w13_weight_triton, layer.w2_weight_triton, self.quant_config
+            )
+            if self._mi250_w4 is not None:
+                logger.info("MI250 MXFP4 wave packed E=%d", self._mi250_w4[0].size(0))
+
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation in [
@@ -1300,10 +1314,12 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             global_num_experts = local_num_experts
 
         dsv41 = (
-            (_USE_DSV41_GEMV or _USE_DSV41_GROUPED)
+            (_USE_DSV41_GEMV or _USE_DSV41_GROUPED or _USE_DSV41_PACK)
             and triton_kernels_version == "3.8"
-            and global_num_experts == 384
-            and local_num_experts == 48
+            and (
+                (global_num_experts == 384 and local_num_experts == 48)
+                or (_USE_DSV41_PACK and global_num_experts == 128 and local_num_experts == 16)
+            )
             and activation == MoEActivation.SILU
             and self._lora_context is None
             and not apply_router_weight_on_input
@@ -1311,6 +1327,14 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             and a2_scale is None
             and current_platform.is_rocm()
         )
+        packed = getattr(self, "_mi250_w4", None)
+        if packed is not None:
+            if not dsv41 or local_num_experts != packed[0].size(0):
+                raise RuntimeError("Invalid MI250 packed expert dispatch")
+            from vllm.models.deepseek_v41.amd.ops.expert26 import compute
+            compute(output, hidden_states, packed, topk_weights, topk_ids)
+            logger.info_once("MI250 MXFP4 wave active E=%d", local_num_experts)
+            return
         if dsv41 and _USE_DSV41_GEMV and hidden_states.size(0) <= 6:
             from vllm.models.deepseek_v41.amd.ops.mxfp4_gfx90a import try_routed_gemv
 
@@ -1330,15 +1354,21 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
 
         topk = topk_ids.size(1)
         inverse = None
+        pack_routes = (
+            _USE_DSV41_PACK
+            and topk_ids.is_contiguous()
+            and topk_weights.is_contiguous()
+            and 1 <= hidden_states.size(0) <= 2048
+        )
         if (
             dsv41
-            and _USE_DSV41_GROUPED
-            and topk == 6
+            and (pack_routes or (_USE_DSV41_GROUPED and 64 <= hidden_states.size(0) <= 1024))
+            and ((topk == 6 and local_num_experts == 48)
+                 or (pack_routes and topk == 3 and local_num_experts == 16))
             and topk_ids.shape == (hidden_states.size(0), topk)
             and topk_weights.shape == topk_ids.shape
             and topk_ids.dtype in (torch.int32, torch.int64)
             and topk_weights.dtype in (torch.bfloat16, torch.float32)
-            and 64 <= hidden_states.size(0) <= 1024
             and hidden_states.shape[1:] == (5120,)
             and hidden_states.dtype == torch.bfloat16
             and output.shape == hidden_states.shape
@@ -1351,10 +1381,22 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             from vllm.platforms.rocm import on_gfx90a
 
             if on_gfx90a():
-                counts, order, inverse = group_local_routes(topk_ids, local_num_experts)
-                routing_data, gather_indx, scatter_indx = _tk38_routing_data(
-                    counts, order, topk_weights.flatten().float(), topk
-                )
+                if pack_routes:
+                    from vllm.models.deepseek_v41.amd.ops.mxfp4_gfx90a import (
+                        pack_routes as pack_local,
+                    )
+
+                    counts, tokens, gates, inverse = pack_local(
+                        topk_ids, topk_weights, local_num_experts
+                    )
+                    ragged = make_ragged_tensor_metadata(counts, tokens.numel())
+                    routing_data = RoutingData(ragged, gates, tokens, topk, tokens.numel())
+                    gather_indx = scatter_indx = tokens
+                else:
+                    counts, order, inverse = group_local_routes(topk_ids, local_num_experts)
+                    routing_data, gather_indx, scatter_indx = _tk38_routing_data(
+                        counts, order, topk_weights.flatten().float(), topk
+                    )
         if inverse is None:
             routing_data, gather_indx, scatter_indx = self._make_routing_data(
                 topk_ids, topk_weights, local_num_experts
@@ -1367,7 +1409,40 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             a_ragged = routing_data.ragged
             gather_tok = routing_data.gather_tok
             gammas = routing_data.gate_scal
-            inter = matmul(
+            run_matmul = matmul
+            # Only the guarded gfx90a DSv4.1 packed MXFP4 paths. Keep
+            # FP32 accumulation and the same K order, including on DSpark.
+            if (
+                _USE_DSV41_TILES
+                and inverse is not None
+                and pack_routes
+                and getattr(quant_config.w1_precision, "b_microblock_size", None) == 32
+                and getattr(quant_config.w2_precision, "b_microblock_size", None) == 32
+                and getattr(quant_config.w1_precision, "b_mx_scale", None) is not None
+                and getattr(quant_config.w2_precision, "b_mx_scale", None) is not None
+            ):
+                from triton_kernels.matmul import scoped_opt_flags_constraints
+
+                # With EP8 most experts see only a few rows. Avoid 32/64
+                # row padding except for large prefill chunks.
+                constraints = dict(
+                    block_m=32 if M >= 768 else 16,
+                    block_n=128, block_k=128, num_warps=4, split_k=1,
+                )
+                if (M >= 768 and local_num_experts == 48 and topk == 6
+                        and os.getenv("MI250_DSV41_WIDE") == "1"):
+                    from triton_kernels.matmul_details import opt_flags
+
+                    if getattr(opt_flags, "MI250_PREFILL_HINT", False):
+                        constraints["mi250_prefill_waves"] = 3
+                        logger.info_once("Using gfx90a wide prefill waves=3")
+                logger.info_once("Using gfx90a DeepSeek MXFP4 EP8 tiles")
+
+                def run_matmul(*args, **kwargs):
+                    with scoped_opt_flags_constraints(constraints):
+                        return matmul(*args, **kwargs)
+
+            inter = run_matmul(
                 hidden_states,
                 w1,
                 quant_config.w1_bias,
@@ -1400,8 +1475,24 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-            self.activation(activation, act_out, inter)
-            down = matmul(
+            if (
+                _MI250_LOCAL_ACT and inverse is not None and pack_routes
+                and M >= 16 and quant_config.gemm1_clamp_limit == 10.0
+                and inter.dtype == torch.bfloat16 and inter.is_contiguous()
+                and inter.shape == (M * topk, 4608)
+                and act_out.shape == (M * topk, 2304)
+            ):
+                # Activation on the local prefix only. Preserve Inductor's
+                # FP32 clamp, exp, division and product before the BF16 store.
+                from vllm.models.deepseek_v41.amd.ops.mxfp4_gfx90a import (
+                    local_activation,
+                )
+
+                local_activation(inter, act_out, a_ragged.slice_offs)
+                logger.info_once("Using gfx90a local expert activation")
+            else:
+                self.activation(activation, act_out, inter)
+            down = run_matmul(
                 act_out,
                 w2,
                 quant_config.w2_bias,
@@ -1443,7 +1534,7 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
                     combine_local_routes,
                 )
 
-                combine_local_routes(down, inverse, output)
+                combine_local_routes(down, inverse, output, topk)
                 return
             acc = torch.zeros((M, K), dtype=torch.float32, device=hidden_states.device)
             acc.index_add_(0, gather_tok.to(torch.int64), down.to(torch.float32))

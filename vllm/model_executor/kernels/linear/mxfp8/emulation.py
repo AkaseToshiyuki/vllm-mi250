@@ -48,6 +48,10 @@ class EmulationMxfp8LinearKernel(Mxfp8LinearKernel):
             weight = dequant_mxfp8_to_bf16(weight.contiguous(), weight_scale)
         replace_parameter(layer, "weight", weight.contiguous())
         replace_parameter(layer, "weight_scale", weight_scale)
+        import os
+        if os.environ.get("MI250_DSV41_EXPERT26")=="1" and torch.version.hip:
+            from vllm.models.deepseek_v41.amd.ops.linear48 import prepare
+            prepare(layer)
 
     def apply_weights(
         self,
@@ -61,6 +65,11 @@ class EmulationMxfp8LinearKernel(Mxfp8LinearKernel):
         if weight.element_size() >= 2:
             # F.linear requires x and weight share a dtype; .to() is a no-op when
             # they already match (e.g. both BF16).
+            if bias is None and hasattr(layer, "_mi250_plan"):
+                from vllm.models.deepseek_v41.amd.ops.linear48 import project
+                out = project(layer,x)
+                if out is not None:
+                    return out
             output = torch.nn.functional.linear(x, weight.to(x.dtype), bias)
             return output.to(x.dtype)
 

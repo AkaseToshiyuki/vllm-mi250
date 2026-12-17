@@ -16,12 +16,39 @@ MODEL = "DeepSeek-V4.1-Flash-1017"
 ARCH = "DeepseekV41ForCausalLM"
 TP = 8
 PATCHES = {
+    "models/deepseek_v41/amd/ops/liblarge56.so": "1b55b3b92f97c4569bba808dc0d7f9d42cd1a662cce73f5e3705f6c22be6eca2",
+    "models/deepseek_v41/amd/ops/large56.hip": "010ddd87b791189bc24838592321e755c76578506b0b0c3beb3049ee07ac8c87",
+    "models/deepseek_v41/amd/ops/liblinear48.so": "d49d2161854e87114ef0f8c157ba64970654aa51b4c695385735f09e2c359c1d",
+    "models/deepseek_v41/amd/ops/linear48.hip": "9c81b9304306a5e291455865c1db7db349ebabe7ce47d30e7973cf9605b9a147",
+    "models/deepseek_v41/amd/ops/linear48.py": "13d6ddc893b953bf96ac02d96655039fa2f4bb801801679f092650968c801b4c",
+    "model_executor/kernels/linear/mxfp8/emulation.py": "4bcbd12e568b7dbaf1b24c7f4393899c2fa8494232ab023ab5a5570b99a217cd",
+    "renderers/deepseek_v4.py": "26ec88b307cf68db7824bbf09701a6f147306bda26c83da53470c78eccd6e5f9",
+    "renderers/mi250_v41_media.py": "a7f15470340e28d21e71fac961b0547240c9b9d9b6cee72ced3dffa5c4534d7f",
+    "distributed/device_communicators/cuda_communicator.py": "901a8e01fd8cedfb841a42f64f0f2dd410d29ed5cb6fd56b927826359202b4a5",
+    "models/deepseek_v41/amd/ops/xring.py": "3cfbbfad74fdc248fa6e7d0c17ef44602149d66c42991787914824461ec95423",
+    "models/deepseek_v41/amd/ops/xring.hip": "84fd59ad7c0d272e33932d9b2453cdf23e714cfe6ccb017c28e9018cd2e3f467",
+    "models/deepseek_v41/amd/ops/libxring.so": "522d18bef4e236fa53c421886e82db532a526de86a94363914cf9f94070559df",
+    "models/deepseek_v41/amd/ops/expert26.py": "fc210cd556867b91104ddf59f7c5a9506f710f9e88e32d43c170e5572cb1e439",
+    "models/deepseek_v41/amd/ops/libexpert26.so": "17f4c4a5909d8739a738b808c61f0ccd6914d1c1fb88cd1fc23fb1187c370567",
+    "models/deepseek_v41/amd/ops/expert26.hip": "527857e5585e0f4b899c453e63257ab0d7e27d600d79f7761b8fc892a4b80e69",
+    "model_executor/layers/utils.py": (
+        "2f773c9ecc479faf7db30f3afaab0f86b44655a51c62c54f1606c1ea5489dcb9"
+    ),
+    "models/deepseek_v41/amd/model.py": (
+        "a25d3888fe09afa2abcff506b7f814ca0bed1dbad85807e7a8890af0a807ca93"
+    ),
+    "model_executor/layers/fused_moe/router/gate_linear.py": (
+        "7a189370e90eb04f92ccbab32a7a704e54f36106c92d33f3b835c92961ff4b12"
+    ),
+    "model_executor/layers/fused_moe/router/mi250_gate.hip": (
+        "28e74d2695a4e9d579571b5aae93c2878d3d9f408e39894a626cffbda3d2eafc"
+    ),
     "_aiter_ops.py": "1b845957cd062b7c85aeeccc4e0e2a3e70d9fb82cb2fd012ddca821d2b9cbaf3",
     "model_executor/kernels/mhc/torch.py": (
-        "d4af7350773a46bd7e88eea7ee8d90f1b819c7e37dbd6656df98efc7f93ac4a8"
+        "e9f10b696ce5509f89dd05cdcfe29f16b12a537f19ef9f3f7df9a39975cad817"
     ),
     "model_executor/layers/fused_moe/experts/gpt_oss_triton_kernels_moe.py": (
-        "86b965d969e5fcbb8dbe34c67f3785827ab1c265c5e12fc792c56cf866e12810"
+        "63d65a69aa1151068437cf3ab589f4e6dbda443dc9545b8e04b5b997fef4c052"
     ),
     "model_executor/layers/mhc.py": (
         "a50023de45590fdda588871d4603100289489d7184ea64ea870254ee335255da"
@@ -30,36 +57,38 @@ PATCHES = {
         "cb65d14f8f1f9ed009d29b8e452bcf9238afceacb4440873db16449da98eafdf"
     ),
     "models/deepseek_v41/amd/ops/index_prefill_cdna2.py": (
-        "fab933174fe34de6348e6ea90d0ad62b78f8a7bd12d7ebbe21d5b9e3f455ba07"
+        "168fd4a04914330e1fb5200be9f812aa6dc62f94ecd880f79253f94891a51b06"
     ),
     "models/deepseek_v41/amd/ops/mhc_gfx90a.py": (
-        "ed0e51e385bf53d54ac6707af8a4995b30572f31ca34e5ddca3a9acf5bb32acb"
+        "9531d282921a2b8ad61de80e17c3f93a196d64bdf13cda8719d55d4e17954a92"
     ),
     "models/deepseek_v41/amd/ops/mxfp4_gfx90a.py": (
-        "495b660fddadec3ff29b1cb402cb301103a8535eabca41babdee2098f9c12fbf"
+        "395b901a26ac2dbe6afb1e10346d48997bcd1d74a53bda313781df515b862633"
     ),
     "models/deepseek_v41/amd/ops/swa_decode_meta.py": (
         "52199f1ab5010fded4f18889aa146aa7d78d4511c2ad2a330cc22597f181b8f0"
     ),
     "models/deepseek_v41/amd/rocm.py": (
-        "4d1aede3c891248490a374b64d881c864dd14d1bd599fca37111d65feb43f969"
+        "b99384bf8456b8ac0e7d37a17ca7e282d227acafcee4e93300de5f3d7b5a4c77"
     ),
     "v1/attention/ops/rocm_aiter_mla_sparse.py": (
-        "41a30a756861fe47100757ca2e107843ac34b547aca41a998ffee2f5f383151f"
+        "1fb1837f4ef6c6ea180c9ddbd547a9b9eb7bb37311d7edb122f9ac6171aca097"
     ),
 }
 
 
-def profile(long_context, dspark):
+def profile(long_context, dspark, max_images=64):
     args = [
         "--max-model-len",
-        "563200" if long_context else "4096",
+        "481280" if long_context else "4096",
         "--max-num-batched-tokens",
-        "1024",
+        "2048" if long_context else "1024",
         "--enable-expert-parallel",
         "--engram-config",
         '{"cpu_offload":true}',
-        "--language-model-only",
+        "--limit-mm-per-prompt",
+        json.dumps({"image": max_images}),
+        "--mm-processor-cache-gb", "1",
         "--reasoning-parser",
         "deepseek_v41",
         "--tool-call-parser",
@@ -67,7 +96,7 @@ def profile(long_context, dspark):
         "--kernel-config.enable_jit_warmup=False",
     ]
     if long_context:
-        args.extend(["--max-num-seqs", "12", "--gpu-memory-utilization", "0.93"])
+        args.extend(["--max-num-seqs", "12", "--gpu-memory-utilization", "0.905"])
     else:
         args.extend(
             [
@@ -86,7 +115,7 @@ def profile(long_context, dspark):
         }
         speculative = {
             "method": "dspark",
-            "num_speculative_tokens": 5,
+            "num_speculative_tokens": 7,
             "draft_sample_method": "probabilistic",
             "enable_adaptive_verification": True,
         }
@@ -132,12 +161,13 @@ def check_files(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=Path.home() / MODEL)
+    parser.add_argument("--max-images", type=int, default=64, choices=range(1, 65))
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--check", action="store_true", help="Validate without serving")
     parser.add_argument(
         "--long-context",
         action="store_true",
-        help="Plan for 563200 tokens per sequence, 12 slots and a 93%% GPU budget",
+        help="Plan for 481280 tokens per sequence, 12 slots and a 90.5%% GPU budget",
     )
     parser.add_argument(
         "--dspark",
@@ -187,9 +217,13 @@ def main():
             or hashlib.sha256(file.read_bytes()).hexdigest() != expected
         ):
             sys.exit(f"Incorrect vLLM patch: {file}. Install the matching branch.")
+    if hashlib.sha256((Path(__file__).resolve().parent/"mi250_gate.so").read_bytes()).hexdigest() != "bbb6a80569276f0fc107c7af26cf8feb98239c82b2193d4903192f6e5d40c8ca":
+        sys.exit("Incorrect gfx90a gate library.")
+    os.environ["MI250_DSV41_EXPERT26"] = "1"
     os.environ.update(
         VLLM_ROCM_USE_AITER="0",
         VLLM_USE_RUST_FRONTEND="0",
+        MI250_DSV41_MM="1",
         VLLM_HOST_IP="127.0.0.1",
         HF_HUB_OFFLINE="1",
         TVM_FFI_DISABLE_TORCH_C_DLPACK="1",
@@ -229,8 +263,19 @@ def main():
         "--distributed-executor-backend",
         "mp",
         "--enable-auto-tool-choice",
-        *profile(a.long_context, a.dspark),
+        "--enable-prompt-tokens-details",
+        "--enable-per-request-metrics",
+        "--per-request-spec-decode-metrics", "detailed",
+        *profile(a.long_context, a.dspark, a.max_images),
     ]
+    if a.long_context:
+        host_config = {
+            "kv_connector": "SimpleCPUOffloadConnector",
+            "kv_connector_module_path": "mi250_host_prefix",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"lazy_offload": True, "kv_offload_backend": "cpu"},
+        }
+        args += ["--enable-prefix-caching", "--kv-transfer-config", json.dumps(host_config)]
     if a.check:
         from vllm.entrypoints.cli.serve import ServeSubcommand
         from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -248,6 +293,7 @@ def main():
         print(f"PASS: {MODEL} preflight")
         return
     with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", a.port))
     os.execv(sys.executable, [sys.executable, "-m", "vllm.entrypoints.cli.main", *args])
 

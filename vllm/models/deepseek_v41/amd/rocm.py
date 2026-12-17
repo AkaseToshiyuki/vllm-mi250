@@ -638,6 +638,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         self._wo_b_scale: torch.Tensor | None = None
         self._fused_compressor_weight: torch.Tensor | None
         self.register_buffer("_fused_compressor_weight", None, persistent=False)
+        self._cdna2_mm = None
+        self._cdna2_kv = None
         self._fused_compressor_split_sizes: tuple[int, int] | None = None
         # Decode ragged topk metadata is a pure function of the indices its
         # index source published, so every consumer of a source rebuilds the
@@ -667,6 +669,44 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
         return num_heads
+
+    def prepare_cdna2_compressor(self) -> None:
+        # Called at weight finalization, never on a capture stream.
+        if self.compressor is None or os.getenv("MI250_DSV41_KV_K2") != "1":
+            return
+        from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+            _mi250_router,
+        )
+        from vllm.model_executor.utils import refill_derived
+        from vllm.platforms.rocm import on_gfx90a
+
+        path = os.getenv("MI250_DSV41_GATE_LIB")
+        w = self.compressor.fused_wkv_wgate.weight
+        if (path and on_gfx90a() and w.is_cuda and w.dtype == torch.bfloat16
+                and w.shape == (1024, 5120)):
+            packed = w.reshape(64, 16, 640, 8).transpose(1, 2).contiguous()
+            refill_derived(self, "_cdna2_kv", packed)
+            self._cdna2_mm = _mi250_router(path)
+            logger.info_once("Prepared gfx90a compressor K2 projection")
+
+    def _cdna2_kv_score(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        # M=1 uses a different reduction. Leave that and large M to ATen.
+        if (
+            self._cdna2_mm is not None and self._cdna2_kv is not None
+            and x.ndim == 2 and 2 <= x.shape[0] <= 32
+            and x.shape[1] == 5120 and x.dtype == torch.bfloat16
+            and x.is_contiguous() and x.device == self._cdna2_kv.device
+            and x.data_ptr() % 16 == 0
+        ):
+            out = torch.empty((x.shape[0], 1024), device=x.device, dtype=torch.float32)
+            status = self._cdna2_mm(
+                x.data_ptr(), self._cdna2_kv.data_ptr(), out.data_ptr(),
+                x.shape[0], 1024, torch.cuda.current_stream(x.device).cuda_stream,
+            )
+            if status:
+                raise RuntimeError(f"gfx90a compressor kernel error {status}")
+            return out
+        return torch.mm(x, w.T, out_dtype=torch.float32)
 
     def prepare_attn_preshuffle(self) -> None:
         from vllm._aiter_ops import rocm_aiter_ops
@@ -823,10 +863,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             )
 
         def compressor_chain():
-            kv_score = torch.mm(
-                hidden_states,
-                compressor.fused_wkv_wgate.weight.T,
-                out_dtype=torch.float32,
+            kv_score = self._cdna2_kv_score(
+                hidden_states, compressor.fused_wkv_wgate.weight
             )
             latent = compressor(kv_score, positions)
             compressor.insert_cache(latent, positions, self.rotary_emb)
@@ -1019,6 +1057,20 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             return self._bpre_attn_gemm(
                 self.wo_b.weight, self._wo_b_scale, zf, self.wo_b.reduce_results
             )
+        w = self.wo_b
+        if (zf.ndim==2 and zf.shape[0] in (7,8) and hasattr(w,"_mi250_plan")
+                and w.reduce_results and w.tp_size==8 and w.input_is_parallel
+                and w.bias is None and not w.return_bias
+                and not w._forward_hooks and not w._forward_pre_hooks):
+            from vllm.distributed import get_tp_group
+            comm = get_tp_group().device_communicator
+            ring = getattr(comm,"_mi250_ring",None)
+            if (ring is not None and ring.device==zf.device and
+                    comm.pynccl_comm is ring.comm and not ring.comm.disabled):
+                from .ops.linear48 import project
+                direct=project(w,zf,ring)
+                if direct is not None:
+                    return direct
         return self.wo_b(zf)
 
     def forward_mqa(

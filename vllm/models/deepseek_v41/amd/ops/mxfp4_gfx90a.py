@@ -4,6 +4,7 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from vllm.platforms.rocm import on_gfx90a
 
@@ -79,6 +80,41 @@ def _invert_permutation(Order, Keys, Inverse, Size, Experts, BLOCK: tl.constexpr
     tl.store(Inverse + slot, tl.where(key < Experts, i, -1), mask=i < Size)
 
 
+@triton.jit
+def _pack_routes(Ids, Weights, Counts, Tokens, Gates, Inverse,
+                 E: tl.constexpr, TOP: tl.constexpr,
+                 SIZE: tl.constexpr, BLOCK: tl.constexpr):
+    # One workgroup for each local expert, plus one for non-local slots.
+    # Pack in the same stable token order as sort. Do not dispatch the
+    # non-local tail through expert zero. Keep static buffers for graphs.
+    expert = tl.program_id(0)
+    i = tl.arange(0, BLOCK)
+    raw = tl.load(Ids + i, mask=i < SIZE, other=-1).to(tl.int32)
+    key = tl.where((raw >= 0) & (raw < E), raw, E)
+    owned = (key == expert) & (i < SIZE)
+    first = tl.sum((key < expert).to(tl.int32), axis=0)
+    dest = first + tl.cumsum(owned.to(tl.int32), axis=0) - 1
+    if expert < E:
+        tl.store(Counts + expert, tl.sum(owned.to(tl.int32), axis=0))
+    gate = tl.load(Weights + i, mask=owned, other=0.0).to(tl.float32)
+    tl.store(Gates + dest, tl.where(expert < E, gate, 0.0), mask=owned)
+    tl.store(Tokens + dest, i // TOP, mask=owned)
+    tl.store(Inverse + i, tl.where(expert < E, dest, -1), mask=owned)
+
+
+def pack_routes(ids, weights, experts=48):
+    n = ids.numel()
+    counts = torch.empty(experts, device=ids.device, dtype=torch.int32)
+    tokens = torch.empty(n, device=ids.device, dtype=torch.int32)
+    gates = torch.empty(n, device=ids.device, dtype=torch.float32)
+    inverse = torch.empty_like(tokens)
+    _pack_routes[(experts + 1,)](
+        ids, weights, counts, tokens, gates, inverse, experts, ids.shape[1],
+        n, triton.next_power_of_2(n), num_warps=1 if n <= 128 else 4
+    )
+    return counts, tokens, gates, inverse
+
+
 def group_local_routes(ids, experts):
     """Keep the ragged allocation static while excluding nonlocal rows."""
     flat = ids.flatten()
@@ -94,23 +130,23 @@ def group_local_routes(ids, experts):
 
 @triton.jit
 def _combine_ragged(
-    Down, Inverse, Out, Stride, ColStride, K: tl.constexpr, B: tl.constexpr
+    Down, Inverse, Out, Stride, ColStride, K: tl.constexpr, TOP: tl.constexpr, B: tl.constexpr
 ):
     row = tl.program_id(1)
     cols = tl.program_id(0) * B + tl.arange(0, B)
     acc = tl.full((B,), 0.0, tl.float32)
-    for j in tl.static_range(6):
-        idx = tl.load(Inverse + row * 6 + j)
+    for j in tl.static_range(TOP):
+        idx = tl.load(Inverse + row * TOP + j)
         acc += tl.load(
             Down + idx * Stride + cols * ColStride, mask=idx >= 0, other=0
         ).to(tl.float32)
     tl.store(Out + row * K + cols, acc)
 
 
-def combine_local_routes(down, inverse, output):
+def combine_local_routes(down, inverse, output, topk=6):
     """Skip the undefined tail of the grouped GEMM, including all-remote rows."""
     _combine_ragged[(5120 // 256, output.shape[0])](
-        down, inverse, output, down.stride(0), down.stride(1), 5120, 256, num_warps=1
+        down, inverse, output, down.stride(0), down.stride(1), 5120, topk, 256, num_warps=1
     )
 
 
@@ -206,3 +242,26 @@ def try_routed_gemv(output, x, w13, w2, weights, ids, quant, activate, activatio
         )
         _reduce_slots[(5120 // 256, m)](result, output, 5120, 6, 256, num_warps=1)
     return True
+
+@triton.jit
+def _local_act(X, Y, Last, H: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    if row < tl.load(Last):
+        col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        ptr = X + row * (2 * H) + col
+        g = tl.load(ptr, col < H, 0)
+        u = tl.load(ptr + H, col < H, 0).to(tl.float32)
+        g = tl.minimum(g.to(tl.float32), 10., tl.PropagateNan.ALL)
+        u = tl.maximum(u, -10., tl.PropagateNan.ALL)
+        u = tl.minimum(u, 10., tl.PropagateNan.ALL)
+        z = (g / (libdevice.exp(-g) + 1.)) * u
+        tl.store(Y + row * H + col, z, col < H)
+
+
+def local_activation(inter, output, offsets):
+    # Only the contiguous local prefix enters the second ragged GEMM.
+    h = output.shape[1]
+    _local_act[(output.shape[0], triton.cdiv(h, 1024))](
+        inter, output, offsets[-1:], h, 1024,
+        num_warps=4,
+    )

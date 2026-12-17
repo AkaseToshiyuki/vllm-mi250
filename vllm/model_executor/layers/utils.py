@@ -3,6 +3,7 @@
 """Utility methods for model layers."""
 
 import functools
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -430,6 +431,9 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     return False
 
 
+_CDNA2_DRAFT_SPLIT = os.getenv("MI250_DSV41_DRAFT_SPLIT") == "1"
+
+
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -515,6 +519,18 @@ def rocm_unquantized_gemm_impl(
         # reshape can retain a transposed activation's non-contiguous strides.
         # Note: Only build that view inside the branches that consume it.
         x_view = x.reshape(-1, x.size(-1)).contiguous()
+        if (_CDNA2_DRAFT_SPLIT and n == 5 and bias is None
+                and x_view.dtype == weight.dtype == torch.bfloat16
+                and (m, k) in ((16160, 5120), (129280, 256))):
+            from vllm.platforms.rocm import on_gfx90a
+
+            if on_gfx90a():
+                # Preserve wvSplitK's reduction and do one gather downstream.
+                # The five-row implementation rereads weights on this ISA.
+                first = ops.wvSplitK(weight, x_view[:4], cu_count, None)
+                last = ops.wvSplitK(weight, x_view[4:], cu_count, None)
+                logger.info_once("Using gfx90a five-row draft split")
+                return torch.cat((first, last)).reshape(*x.shape[:-1], m)
         out = ops.wvSplitK(weight, x_view, cu_count, bias)
         return out.reshape(*x.shape[:-1], weight.shape[0])
 

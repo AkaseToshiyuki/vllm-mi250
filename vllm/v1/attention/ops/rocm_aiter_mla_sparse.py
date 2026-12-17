@@ -45,6 +45,10 @@ logger = init_logger(__name__)
 
 FP8_DTYPE = current_platform.fp8_dtype()
 _CDNA2_CANDIDATES = os.getenv("MI250_DSV41_CANDIDATES") == "1"
+_CDNA2_STAGE1 = os.getenv("MI250_DSV41_STAGE1") == "1"
+_CDNA2_WAVES = os.getenv("MI250_DSV41_WAVES") == "1"
+_CDNA2_COMPACT = os.getenv("MI250_DSV41_COMPACT") == "1"
+_CDNA2_PREFILL = os.getenv("MI250_DSV41_PREFILL") == "1"
 
 
 @functools.cache
@@ -756,6 +760,49 @@ def _fp8_paged_mqa_logits_decode_kernel(
             tl.store(logits_ptr + row * stride_logits_row + pos, s, mask=mask_pos)
 
 
+@triton.jit
+def _score47(Q,K,S,W,L,T,Y,QB,QN,QH,WS,KSTR,SSTR,OFF,BSTR,YS,MAXPAGE,MAXLEN,BLOCK:tl.constexpr,SPL:tl.constexpr,NEXT:tl.constexpr,PER:tl.constexpr,SHUF:tl.constexpr,R:tl.constexpr):
+    row=tl.program_id(0)*R
+    split=tl.program_id(1)
+    b=row//NEXT
+    n=row%NEXT
+    h=tl.arange(0,32)
+    d=tl.arange(0,128)
+    col=tl.arange(0,16)
+    stop=0
+    lengths=()
+    queries=()
+    weights=()
+    for j in tl.static_range(R):
+        if PER:
+            e=tl.load(L+row+j)
+        else:
+            e=tl.load(L+b)-NEXT+n+j+1
+        e=tl.minimum(tl.maximum(e,0),MAXLEN)
+        lengths+=(e,)
+        stop=tl.maximum(e,stop)
+        q=tl.load(Q+b*QB+(n+j)*QN+h[:,None]*QH+d[None,:])
+        queries+=(q.to(tl.float8e4nv,bitcast=True).to(tl.bfloat16),)
+        weights+=(tl.load(W+(row+j)*WS+h).to(tl.float32),)
+    for start in tl.range(split*16,stop,SPL*16):
+        pos=start+col
+        logical=start//BLOCK
+        ok=logical<MAXPAGE
+        page=tl.load(T+b*BSTR+logical,ok,0).to(tl.int64)
+        tok=pos-logical*BLOCK
+        if SHUF:
+            t=tok[:,None]//16*2048+d[None,:]//16*256+tok[:,None]%16*16+d[None,:]%16
+        else:t=tok[:,None]*128+d[None,:]
+        valid=(pos<stop)&ok
+        k=tl.load(K+page*KSTR+t,valid[:,None],0.).to(tl.float8e4nv,bitcast=True).to(tl.bfloat16)
+        scale=tl.load(S+page*SSTR+OFF+tok,valid,0.)
+        for j in tl.static_range(R):
+            prod=tl.dot(k,tl.trans(queries[j]))
+            partial=tl.maximum(prod,0.)*weights[j][None,:]
+            score=tl.sum(partial,axis=1)*scale
+            tl.store(Y+(row+j)*YS+pos,score,(pos<lengths[j])&ok)
+
+
 def rocm_fp8_paged_mqa_logits_triton(
     q_fp8: torch.Tensor,
     kv_cache_fp8: torch.Tensor,
@@ -807,6 +854,23 @@ def rocm_fp8_paged_mqa_logits_triton(
         )
     tiles_cap = (max_model_len + BLOCK_KV - 1) // BLOCK_KV
     N_SPLITS = max(1, min(max(1, _decode_cu_count()), tiles_cap, 1024 // rows))
+    # One wave preserves the original head reduction. Two waves do not.
+    wave47 = (cdna2 and num_heads==32 and head_size==128 and next_n in (1,8)
+              and os.environ.get("MI250_DSV41_EXPERT26")=="1"
+              and block_size%16==0 and q_fp8.stride(-1)==weights.stride(-1)==1
+              and block_tables.stride(-1)==1)
+    if wave47 and candidates is None:
+        group = 4 if next_n==8 else 1
+        splits = N_SPLITS * group
+        _score47[(rows//group, splits)](
+            q_fp8.view(torch.uint8),kv_flat,kv_scale,weights,cl,block_tables,
+            out_logits,q_fp8.stride(0),q_fp8.stride(1),q_fp8.stride(2),
+            weights.stride(0),kv_val.stride(0),kv_scale.stride(0),
+            block_size*head_size//4,block_tables.stride(0),out_logits.stride(0),
+            max_blocks,max_model_len,block_size,splits,next_n,ctx_per_row,
+            shuffled,group,num_warps=1,num_stages=1,
+        )
+        return out_logits
     _fp8_paged_mqa_logits_decode_kernel[(rows, N_SPLITS)](
         q_fp8.view(torch.uint8) if cdna2 else q_fp8,
         kv_flat if cdna2 else kv_val,
@@ -837,8 +901,8 @@ def rocm_fp8_paged_mqa_logits_triton(
         SHUFFLED=shuffled,
         Candidates=candidates,
         Limits=limits,
-        num_warps=4,
-        num_stages=2,
+        num_warps=1 if wave47 else 4,
+        num_stages=1 if wave47 else 2,
     )
     return out_logits
 
@@ -1632,14 +1696,56 @@ def rocm_aiter_sparse_attn_indexer(
                     "NORMAL" if _indexer_k_is_c4a_block_flat(compress_ratio) else None
                 ),
             )
-            logits = rocm_fp8_mqa_logits(
-                q_fp8[chunk.token_start : chunk.token_end],
-                (k_fp8, k_scale.view(torch.float32)),
-                weights[chunk.token_start : chunk.token_end],
-                chunk.cu_seqlen_ks,
-                chunk.cu_seqlen_ke,
+            span = slice(chunk.token_start, chunk.token_end)
+            chunk_q = q_fp8[span]
+            kv = k_fp8, k_scale.view(torch.float32)
+            use_selected = (
+                _CDNA2_PREFILL
+                and candidate_blocks is not None
+                and not candidate_write
+                and compress_ratio == 1
+                and candidate_block_size == 8
+                and topk_tokens == 512
+                and chunk.max_seqlen_k >= 32768
+                and k_fp8.shape[0] % 128 == 0
+                and candidate_blocks.ndim == 2
+                and candidate_blocks.shape[1] == 2048
+                and candidate_blocks.shape[0] >= chunk.token_end
+                and candidate_blocks.dtype == torch.int32
+                and candidate_blocks.is_contiguous()
+                and k_fp8.dtype == torch.float8_e4m3fn
+                and _cdna2_paged_layout(chunk_q, compress_ratio)
             )
-            if candidate_blocks is not None:
+            if use_selected:
+                from vllm.models.deepseek_v41.amd.ops.index_prefill_cdna2 import (
+                    logits as selected_logits,
+                )
+
+                assert candidate_blocks is not None
+                if (_CDNA2_COMPACT and k_fp8.shape[0] >= 131072
+                        and chunk.block_table.shape[0] == 1
+                        and chunk_q.shape[0] >= 64):
+                    from vllm.models.deepseek_v41.amd.ops.index_prefill_cdna2 import (
+                        compact_topk,
+                    )
+
+                    if compact_topk(
+                        chunk_q, kv, weights[span], chunk.cu_seqlen_ks,
+                        chunk.cu_seqlen_ke, candidate_blocks[span],
+                        topk_indices_buffer[span, :topk_tokens],
+                    ):
+                        logger.info_once("Using gfx90a guarded compact prefill")
+                        continue
+                    logger.info_once("Retrying full gfx90a prefill selection")
+                logits = selected_logits(
+                    chunk_q, kv, weights[span], chunk.cu_seqlen_ks,
+                    chunk.cu_seqlen_ke, candidate_blocks[span],
+                )
+            else:
+                logits = rocm_fp8_mqa_logits(
+                    chunk_q, kv, weights[span], chunk.cu_seqlen_ks, chunk.cu_seqlen_ke,
+                )
+            if candidate_blocks is not None and not use_selected:
                 from vllm.model_executor.layers.sparse_attn_indexer import (
                     _apply_candidate_mask,
                     _select_candidate_blocks,
@@ -2845,6 +2951,97 @@ def _load_fp8_ds_mla_gfx950_tail128(
     return tl.where(valid[:, None], value, zero)
 
 
+# Keep the original 16-key recurrence, masks, BF16 cache conversion and sink.
+@triton.jit
+def _mi250_decode_qk(Q,C,I,P,KV,L,cs,bs,rows,q0,q1,scale,NUZ:tl.constexpr):
+    m=tl.program_id(0)
+    lo=tl.load(P+m)
+    end=tl.load(P+m+1)
+    h=tl.arange(0,16)
+    d=tl.arange(0,512)
+    r=tl.arange(0,64)
+    q=Q+m*q0+h[:,None]*q1
+    qn=tl.load(q+d[None,:],(h[:,None]<8)&(d[None,:]<448),0.)
+    qr=tl.load(q+448+r[None,:],h[:,None]<8,0.)
+    for start in tl.range(lo+16*tl.program_id(1),end,16*tl.num_programs(1)):
+        i=start+tl.arange(0,16)
+        slot=tl.load(I+i,i<end,-1)
+        valid=(slot>=0)&(slot<rows)&(i<end)
+        safe=tl.where(valid,slot,0)
+        off=safe%bs
+        b=C+(safe//bs).to(tl.int64)*cs
+        c=b+off*576
+        mask=valid[:,None]&(d[None,:]<448)
+        raw=tl.load(c[:,None]+d[None,:],mask,0)
+        sc=tl.load((b+bs*576+off*8)[:,None]+d[None,:]//64,mask,127)
+        if NUZ:
+            v=raw.to(tl.float8e4b8, bitcast=True)
+        else:
+            v=raw.to(tl.float8e4nv, bitcast=True)
+        x=v.to(tl.bfloat16)*tl.exp2(sc.to(tl.float32)-127.).to(tl.bfloat16)
+        x=tl.where(mask&(x==x),x,tl.full((16,512),0.,tl.bfloat16))
+        y=tl.load((c+448).to(tl.pointer_type(tl.bfloat16))[:,None]+r[None,:],valid[:,None],0.)
+        y=tl.where(valid[:,None]&(y==y),y,tl.full((16,64),0.,tl.bfloat16))
+        logit=tl.dot(qn,tl.trans(x))+tl.dot(qr,tl.trans(y))
+        logit*=scale
+        neg=-3.4028234663852886e38
+        logit=tl.where((h[:,None]<8)&valid[None,:],logit,neg)
+        tl.store(L+i[None,:]*8+h[:,None],logit,(h[:,None]<8)&(i[None,:]<end))
+        tl.store(KV+i[:,None]*512+d[None,:],x,(i[:,None]<end)&(d[None,:]<448))
+        tl.store(KV+i[:,None]*512+448+r[None,:],y,i[:,None]<end)
+
+@triton.jit
+def _mi250_decode_pv(K0,L0,P0,K1,L1,P1,Sink,Out,o0,o1,T:tl.constexpr,E:tl.constexpr):
+    m=tl.program_id(0)
+    h=tl.arange(0,16)
+    d=tl.program_id(1)*T+tl.arange(0,T)
+    neg=-3.4028234663852886e38
+    mx=tl.full((16,),neg,tl.float32)
+    denom=tl.full((16,),0.,tl.float32)
+    acc=tl.full((16,T),0.,tl.float32)
+    for seq in tl.static_range(0,E):
+        if seq==0:
+            lo=tl.load(P0+m)
+            hi=tl.load(P0+m+1)
+        else:
+            lo=tl.load(P1+m)
+            hi=tl.load(P1+m+1)
+        for start in tl.range(lo,hi,16):
+            i=start+tl.arange(0,16)
+            if seq==0:
+                a=tl.load(L0+i[None,:]*8+h[:,None],(i[None,:]<hi)&(h[:,None]<8),neg)
+                v=tl.load(K0+i[:,None]*512+d[None,:],i[:,None]<hi,0.)
+            else:
+                a=tl.load(L1+i[None,:]*8+h[:,None],(i[None,:]<hi)&(h[:,None]<8),neg)
+                v=tl.load(K1+i[:,None]*512+d[None,:],i[:,None]<hi,0.)
+            mx2=tl.maximum(mx,tl.max(a,1))
+            alpha=tl.exp(mx-mx2)
+            y=tl.where(a!=neg,tl.exp(a-mx2[:,None]),0.)
+            denom=denom*alpha+tl.sum(y,1)
+            acc=acc*alpha[:,None]+tl.dot(y.to(tl.bfloat16),v)
+            mx=mx2
+    if Sink is not None:
+        sk=tl.load(Sink+h,h<8,neg).to(tl.float32)
+        mx2=tl.maximum(mx,sk)
+        alpha=tl.exp(mx-mx2)
+        denom=denom*alpha+tl.exp(sk-mx2)
+        acc=acc*alpha[:,None]
+    z=tl.where(denom[:,None]>0.,acc/tl.maximum(denom,1.e-30)[:,None],0.)
+    tl.store(Out+m*o0+h[:,None]*o1+d[None,:],z,h[:,None]<8)
+
+def _mi250_parallel_kv(q,main,idx,p,extra,j,u,sink,out,scale,nuz=False,t=64,warps=2):
+    nq=q.size(0)
+    def launch(c,i,ptr,fn):
+        kv=q.new_empty((i.numel(),512))
+        score=q.new_empty((i.numel(),8),dtype=torch.float32)
+        _mi250_decode_qk[(nq,max(1,min(64,triton.cdiv(i.numel(),16*nq))))](q,c,i,ptr,kv,score,c.stride(0),c.shape[1],c.shape[0]*c.shape[1],*q.stride()[:2],scale,fn,num_stages=1,num_warps=4)
+        return kv,score,ptr
+    a=launch(main,idx,p,nuz)
+    b=launch(extra,j,u,False) if extra is not None else a
+    _mi250_decode_pv[(nq,512//t)](*a,*b,sink,out,*out.stride()[:2],t,2 if extra is not None else 1,num_stages=1,num_warps=warps)
+    return out
+
+
 @triton.jit
 def _sparse_attn_decode_ragged_kernel(
     q_ptr,
@@ -3949,7 +4146,16 @@ def _rocm_sparse_attn_prefill_ragged_triton(
     block_h = 16
     block_d = triton.next_power_of_2(head_dim)
     block_k = 16 if head_dim >= 256 else 32
-    num_warps = 4
+    # CDNA2 only. Keep the 16-key online softmax traversal and BF16 dot
+    # order fixed. With 8 local heads the smaller workgroup fits better.
+    use_two_waves = (
+        _CDNA2_WAVES and get_cdna_version() == 2
+        and q.dtype == kv.dtype == torch.bfloat16
+        and num_heads == 8 and head_dim == 512 and nope_head_dim == 448
+        and rope_head_dim == 64 and 24 <= num_queries <= 2048
+        and q.stride(-1) == kv.stride(-1) == 1
+    )
+    num_warps = 2 if use_two_waves else 4
     if out is None:
         out = torch.empty_like(q)
     else:
@@ -3983,6 +4189,10 @@ def _rocm_sparse_attn_prefill_ragged_triton(
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         BLOCK_K=block_k,
+        # gfx90a, 8 local heads and D=512 only. Do not pipeline another
+        # KV tile over the online softmax state. Keep the K traversal
+        # and the original accumulator types and reduction order.
+        **({"num_stages": 1} if use_two_waves and _CDNA2_STAGE1 else {}),
         num_warps=num_warps,
     )
     return out
@@ -4553,6 +4763,20 @@ def _rocm_sparse_attn_decode_ragged_triton(
 
     if not (_ON_GFX942 or _ON_GFX950):  # Fallback path for un-tuned architectures.
         block_k = 16 if head_dim >= 256 else 32
+        if (
+            _CDNA2_STAGE1 and get_cdna_version() == 2
+            and 1 <= num_queries <= 36 and num_heads == 8
+            and nope_head_dim == 448 and rope_head_dim == 64
+            and q.dtype == torch.bfloat16 and q.stride(-1) == out.stride(-1) == 1
+            and main_cache.dtype == extra_cache.dtype == torch.uint8
+            and main_cache.stride(-1) == extra_cache.stride(-1) == 1
+            and main_indices.numel() + extra_indices.numel() <= 131072
+        ):
+            return _mi250_parallel_kv(
+                q, main_cache, main_indices, main_indptr,
+                extra_cache if has_extra else None, extra_indices, extra_indptr,
+                attn_sink if has_attn_sink else None, out, scale, is_fnuz, 64, 2,
+            )
         _sparse_attn_decode_ragged_kernel[(num_queries, heads_blocks)](
             q,
             main_cache,
@@ -4584,7 +4808,16 @@ def _rocm_sparse_attn_decode_ragged_triton(
             IS_FNUZ_EXTRA=False,
             BLOCK_H=block_h,
             BLOCK_K=block_k,
-            num_warps=8,
+            **(
+                {"num_warps": 4, "num_stages": 1}
+                if (
+                    _CDNA2_STAGE1 and get_cdna_version() == 2
+                    and q.dtype == torch.bfloat16 and q.stride(-1) == 1
+                    and num_heads == 8 and head_dim == 512
+                    and nope_head_dim == 448 and rope_head_dim == 64
+                    and 1 <= num_queries <= 72
+                ) else {"num_warps": 8}
+            ),
         )
         return out
 
@@ -5066,7 +5299,10 @@ def rocm_sparse_attn_decode(
         direct_out = None
     else:
         assert output is not None
-        direct_out = output if _ON_GFX950 and output.dtype == torch.bfloat16 else None
+        direct_out = output if (
+            (_ON_GFX950 or (get_cdna_version() == 2 and output.is_contiguous()))
+            and output.dtype == torch.bfloat16 and output.shape == q.shape
+        ) else None
     attn_out = _rocm_sparse_attn_decode_triton(
         q=q,
         main_cache=swa_k_cache,
@@ -5095,7 +5331,11 @@ def rocm_sparse_attn_decode(
     assert output is not None
     if direct_out is None:
         output.copy_(attn_out.to(output.dtype))
-    return output.shape[0] if inv_rope_positions is not None else 0
+    # Only the split-K reduce epilogue actually applied inverse RoPE.
+    # gfx90a returns from the single-pass ragged path before that epilogue.
+    # Report zero so forward_mqa rotates the decode rows exactly once.
+    fused = (_ON_GFX942 or _ON_GFX950) and inv_rope_positions is not None
+    return output.shape[0] if fused else 0
 
 
 @triton.jit(do_not_specialize=["token_offset"])

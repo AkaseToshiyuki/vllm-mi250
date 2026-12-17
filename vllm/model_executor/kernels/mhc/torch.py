@@ -4,6 +4,7 @@ import os
 
 import torch
 
+_USE_DSV41_POST = os.getenv("MI250_DSV41_POST") == "1"
 _USE_DSV41_GATES = os.getenv("MI250_DSV41_MHC") == "1"
 
 
@@ -182,6 +183,30 @@ def mhc_post_torch(
     post_layer_mix: torch.Tensor,
     comb_res_mix: torch.Tensor,
 ) -> torch.Tensor:
+    if (
+        _USE_DSV41_POST
+        and torch.version.hip
+        and residual.is_cuda
+        and residual.ndim == 3
+        and residual.shape[1:] == (4, 5120)
+        and 1 <= residual.size(0) <= 2048
+        and x.shape == (residual.size(0), 5120)
+        and x.dtype == residual.dtype == torch.bfloat16
+        and post_layer_mix.shape == (residual.size(0), 4, 1)
+        and comb_res_mix.shape == (residual.size(0), 4, 4)
+        and post_layer_mix.dtype == comb_res_mix.dtype == torch.float32
+        and all(
+            a.device == residual.device and a.is_contiguous()
+            for a in (residual, x, post_layer_mix, comb_res_mix)
+        )
+    ):
+        from vllm.platforms.rocm import on_gfx90a
+
+        if on_gfx90a():
+            from vllm.models.deepseek_v41.amd.ops.mhc_gfx90a import post4
+
+            return post4(x, residual, post_layer_mix, comb_res_mix)
+
     mixed_residual = torch.einsum(
         "...ij,...ih->...jh",
         comb_res_mix.to(torch.float32),

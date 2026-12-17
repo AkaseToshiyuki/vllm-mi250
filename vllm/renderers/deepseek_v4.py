@@ -113,6 +113,23 @@ class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
 
 
 class DeepseekV41Renderer(DeepseekV4Renderer):
+    def render_messages(self, messages, params):
+        from .mi250_v41_media import expand_videos, video_plan
+        cap = video_plan(messages, self.model_config)
+        if cap is not None:
+            messages = expand_videos(messages, self.model_config, cap)
+        return super().render_messages(messages, params)
+
+    async def render_messages_async(self, messages, params):
+        from .mi250_v41_media import expand_videos, video_plan
+        cap = video_plan(messages, self.model_config)
+        if cap is not None:
+            import asyncio
+            messages = await asyncio.to_thread(
+                expand_videos, messages, self.model_config, cap
+            )
+        return await super().render_messages_async(messages, params)
+
     def _apply_chat_template(self, *args, **kwargs):
         image_order: list[int] = []
         kwargs["image_order"] = image_order

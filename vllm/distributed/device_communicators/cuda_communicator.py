@@ -103,6 +103,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
         from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
 
+        self._mi250_ring = None
         self.pynccl_comm: PyNcclCommunicator | None = None
         if self.world_size > 1:
             self.pynccl_comm = PyNcclCommunicator(
@@ -386,6 +387,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
             scope="global",
         )
 
+    def enable_mi250_reduce(self):
+        if self._mi250_ring is not None:
+            return
+        from vllm.models.deepseek_v41.amd.ops.xring import Ring
+        from vllm.utils.torch_utils import current_stream
+        if (self.world_size != 8 or self.unique_name.split(":")[0] != "tp"
+                or self.pynccl_comm is None or self.pynccl_comm.disabled):
+            return
+        with torch.inference_mode(False), torch.cuda.device(self.device):
+            stream = current_stream()
+            with torch.cuda.stream(stream):
+                r = Ring(self.pynccl_comm, self.cpu_group)
+                r.calibrate([4,5,6,7,8,10,12,14,15,16,18,20,21,24,28,30,32,35,36,40,42,48,49,50,54,56,60,63,64,66,70,72,77,80,84,88,96,128],stream)
+                stream.synchronize()
+            self._mi250_ring = r
+            logger.info("MI250 peer verified rows %s", list(r.tables))
+
     def all_reduce(self, input_):
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
@@ -462,6 +480,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
             torch.distributed.all_reduce(out, group=self.device_group)
             return out
         assert pynccl_comm is not None
+        ring = self._mi250_ring
+        if (ring is not None and input_.dtype == torch.bfloat16
+                and input_.ndim == 2 and input_.size(1) == 5120
+                and input_.size(0) in ring.tables):
+            from vllm.utils.torch_utils import current_stream
+            # Selection is shape-only across ranks. Normalize local alignment
+            # instead of risking a divergent sequence of RCCL collectives.
+            assert input_.device == ring.device
+            x = input_.contiguous()
+            if x.data_ptr() % 16:
+                x = x.clone()
+            out = torch.empty_like(x)
+            ring.run(x, out, current_stream())
+            logger.info_once("MI250 peer active rows=%d", x.size(0))
+            return out
         out = pynccl_comm.all_reduce(input_)
         if out is None:
             # fall back to the default all-reduce using PyTorch.
@@ -860,6 +893,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             raise ValueError("No PyNCCL communicator found")
 
     def destroy(self):
+        if self._mi250_ring is not None:
+            self._mi250_ring.close()
+            self._mi250_ring = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None

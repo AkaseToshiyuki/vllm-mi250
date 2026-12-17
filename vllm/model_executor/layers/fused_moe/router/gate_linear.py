@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
+import os
 from functools import cache
 
 import torch
@@ -20,6 +22,18 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
+
+
+@cache
+def _mi250_router(path: str):
+    # The HIP library is built explicitly for this installation.
+    lib = ctypes.CDLL(path)
+    run = lib.mi250_gate_v2
+    p = ctypes.c_void_p
+    i = ctypes.c_int
+    run.argtypes = [p, p, p, i, i, p]
+    run.restype = i
+    return run
 
 
 @PluggableLayer.register("gate_linear")
@@ -188,6 +202,23 @@ class GateLinear(ReplicatedLinear):
             assert isinstance(self.quant_method, UnquantizedLinearMethod)
             self.quant_method = _GateLinearMethod()
             logger.info_once("Enabled ROCm BF16x3 router GEMM.")
+
+        self._mi250_gate = None
+        path = os.getenv("MI250_DSV41_GATE_LIB")
+        if (
+            path
+            and current_platform.is_rocm()
+            and self.allow_cublas_router_gemm
+            and input_size == 5120
+            and output_size in (128, 384)
+            and isinstance(self.quant_method, UnquantizedLinearMethod)
+        ):
+            from vllm.platforms.rocm import on_gfx90a
+
+            if on_gfx90a():
+                self._mi250_gate = _mi250_router(path)
+                self._mi250_packed = None
+                self.quant_method = _GateLinearMethod()
 
         # cuteDSL ll_bf16_gemm/ll_fp32w_gemm eligibility. Any dims supported, but
         # SM90+ required because:
@@ -376,6 +407,29 @@ class GateLinear(ReplicatedLinear):
 
         # Tier 6: cuBLAS bf16→fp32
         if self.allow_cublas_router_gemm and x.dtype == torch.bfloat16:
+            if (
+                self._mi250_gate is not None
+                and self._mi250_packed is not None
+                and x.ndim == 2
+                and 2 <= x.shape[0] <= 32
+                and x.shape[1] == 5120
+                and x.is_cuda
+                and x.device == self._mi250_packed.device
+                and x.is_contiguous()
+                and x.data_ptr() % 16 == 0
+                and not torch.is_grad_enabled()
+            ):
+                n = self._mi250_packed.shape[0] * 16
+                output = torch.empty(
+                    (x.shape[0], n), device=x.device, dtype=torch.float32
+                )
+                result = self._mi250_gate(
+                    x.data_ptr(), self._mi250_packed.data_ptr(), output.data_ptr(),
+                    x.shape[0], n, torch.cuda.current_stream(x.device).cuda_stream,
+                )
+                if result:
+                    raise RuntimeError(f"MI250 router launch failed ({result})")
+                return self._return(output)
             if self.is_gfx950:
                 output = torch.ops.vllm.fp32_router_gemm_dispatch(x, self.weight, False)
             else:
@@ -418,6 +472,20 @@ class _GateLinearMethod(UnquantizedLinearMethod):
         # nothing breaks today only because platform_supported() is False on
         # CPU.
         super().process_weights_after_loading(layer)
+        if layer._mi250_gate is not None:
+            w = layer.weight
+            if not (
+                w.is_cuda and w.dtype == torch.bfloat16
+                and w.shape in ((384, 5120), (128, 5120))
+            ):
+                raise RuntimeError("MI250 router received incompatible weights")
+            packed = (
+                w.reshape(w.shape[0] // 16, 16, 640, 8)
+                .transpose(1, 2)
+                .contiguous()
+            )
+            refill_derived(layer, "_mi250_packed", packed)
+            logger.info_once("Loaded exact gfx90a K2 router weights.")
         if not layer.allow_rocm_bf16x3_router_gemm:
             return
         try:

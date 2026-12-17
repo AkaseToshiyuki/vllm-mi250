@@ -75,3 +75,31 @@ def collapse(residual, carry):
             residual, carry, out, 256, num_warps=2, enable_fp_fusion=False
         )
     return out
+
+
+@triton.jit
+def _post4(X, R, P, C, Y, B: tl.constexpr):
+    # [tokens,4,5120]. Keep the four-term FP32 inner product in order,
+    # then add the separately rounded post product before BF16 conversion.
+    t = tl.program_id(1)
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    h = tl.arange(0, 4)
+    x = tl.load(X + t * 5120 + i).to(tl.float32)
+    p = tl.load(P + 4 * t + h)
+    post = x[None, :] * p[:, None]
+    acc = tl.full((4, B), 0., tl.float32)
+    for j in tl.static_range(4):
+        coeff = tl.load(C + t * 16 + 4 * j + h)
+        r = tl.load(R + (4 * t + j) * 5120 + i).to(tl.float32)
+        acc = tl.fma(r[None, :], coeff[:, None], acc)
+    tl.store(Y + (4 * t + h[:, None]) * 5120 + i[None, :], acc + post)
+
+
+def post4(x, residual, post_layer_mix, comb_res_mix, block=256):
+    result = torch.empty_like(residual)
+    with torch.cuda.device(x.device):
+        _post4[(5120 // block, residual.size(0))](
+            x, residual, post_layer_mix, comb_res_mix, result, block,
+            num_warps=2, enable_fp_fusion=False,
+        )
+    return result

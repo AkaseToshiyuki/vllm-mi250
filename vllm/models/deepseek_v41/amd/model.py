@@ -1484,6 +1484,9 @@ class DeepseekV41LLMForCausalLM(
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mega_moe_weights()
         self.model.finalize_mhc_broadcast_weights()
+        for module in self.model.modules():
+            if isinstance(module, DeepseekV41ROCMAiterMLAAttention):
+                module.prepare_cdna2_compressor()
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
