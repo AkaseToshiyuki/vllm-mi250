@@ -18,10 +18,10 @@ def mem_free():
                 if x.startswith('MemFree:'))
 
 def release_clean_shards(model):
-    """Only advise the 1017 checkpoint. No file writes or global cache flush."""
+    """Only advise the selected checkpoint. No file writes or global cache flush."""
     import os,json
     root=Path(model).resolve()
-    if root.name!='DeepSeek-V4.1-Flash-1017':
+    if root.name not in ('DeepSeek-V4.1-Flash-1017','DeepSeek-V4.1-Flash-1214'):
         return 0
     done=0
     try:

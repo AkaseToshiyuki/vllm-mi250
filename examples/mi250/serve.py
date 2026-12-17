@@ -12,17 +12,20 @@ import struct
 import sys
 from pathlib import Path
 
-MODEL = "DeepSeek-V4.1-Flash-1017"
+MODEL = "DeepSeek-V4.1-Flash-1214"
 ARCH = "DeepseekV41ForCausalLM"
 TP = 8
 PATCHES = {
+    "tokenizers/mi250_ds1214_encoding.py": "bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f",
+    "tokenizers/mi250_ds1214_bridge.py": "9efe152bdfafe34e1e18d3d425655a64aa02ca181853f35dab4569ce07977c00",
+    "tokenizers/deepseek_v41.py": "f7e43e4f63dcd733edfb667b389b04ffa61404378908b4bdd6f595ec32c706f6",
     "models/deepseek_v41/amd/ops/liblarge56.so": "1b55b3b92f97c4569bba808dc0d7f9d42cd1a662cce73f5e3705f6c22be6eca2",
     "models/deepseek_v41/amd/ops/large56.hip": "010ddd87b791189bc24838592321e755c76578506b0b0c3beb3049ee07ac8c87",
     "models/deepseek_v41/amd/ops/liblinear48.so": "d49d2161854e87114ef0f8c157ba64970654aa51b4c695385735f09e2c359c1d",
     "models/deepseek_v41/amd/ops/linear48.hip": "9c81b9304306a5e291455865c1db7db349ebabe7ce47d30e7973cf9605b9a147",
     "models/deepseek_v41/amd/ops/linear48.py": "13d6ddc893b953bf96ac02d96655039fa2f4bb801801679f092650968c801b4c",
     "model_executor/kernels/linear/mxfp8/emulation.py": "4bcbd12e568b7dbaf1b24c7f4393899c2fa8494232ab023ab5a5570b99a217cd",
-    "renderers/deepseek_v4.py": "26ec88b307cf68db7824bbf09701a6f147306bda26c83da53470c78eccd6e5f9",
+    "renderers/deepseek_v4.py": "7f3a6b52bc5e8fca9f5c63fc186b90ce5d40128a7e68b790ddd73fa83f6252e6",
     "renderers/mi250_v41_media.py": "a7f15470340e28d21e71fac961b0547240c9b9d9b6cee72ced3dffa5c4534d7f",
     "distributed/device_communicators/cuda_communicator.py": "901a8e01fd8cedfb841a42f64f0f2dd410d29ed5cb6fd56b927826359202b4a5",
     "models/deepseek_v41/amd/ops/xring.py": "3cfbbfad74fdc248fa6e7d0c17ef44602149d66c42991787914824461ec95423",
@@ -200,6 +203,9 @@ def main():
     if a.candidate_index and not a.long_context:
         parser.error("--candidate-index requires --long-context")
     root = a.model.expanduser().resolve()
+    if root.name not in ("DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash-1214"):
+        parser.error("Unrecognized release directory")
+    os.environ["MI250_V41_RELEASE"] = root.name.rsplit("-", 1)[-1]
     if not a.check:
         check_files(root)
     if not 1 <= a.port <= 65535:
@@ -255,7 +261,7 @@ def main():
         "--port",
         str(a.port),
         "--served-model-name",
-        MODEL,
+        root.name,
         "--dtype",
         "bfloat16",
         "--tensor-parallel-size",
@@ -290,7 +296,7 @@ def main():
             f"Validated TP{TP}, {len(PATCHES)} patch files and CLI syntax", flush=True
         )
         check_files(root)
-        print(f"PASS: {MODEL} preflight")
+        print(f"PASS: {root.name} preflight")
         return
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

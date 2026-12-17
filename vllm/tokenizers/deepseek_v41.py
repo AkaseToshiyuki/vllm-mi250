@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import os
 from collections.abc import Iterator
 from typing import Any
 
@@ -41,7 +42,9 @@ def _normalize_messages(
     for message in result:
         image_indices = message["_image_indices"] = []
         role = message.get("role")
-        if role not in ("system", "developer", "user", "assistant", "tool"):
+        if role not in ("system", "developer", "user", "assistant", "tool") and not (
+            role == "latest_reminder" and os.environ.get("MI250_V41_RELEASE") == "1214"
+        ):
             raise ValueError(f"Invalid role: {role}")
         if "reasoning" in message:
             message["reasoning_content"] = message["reasoning"]
@@ -95,7 +98,17 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
         ) -> str | list[int]:
             # The generic renderer's conversation has already flattened text
             # parts with '\n'. V4.1 encodes the original messages with '\n\n'.
-            conversation = _normalize_messages(messages)
+            is_1214 = os.environ.get("MI250_V41_RELEASE") == "1214"
+            if is_1214:
+                # Validate raw blocks, then preserve their boundaries until
+                # 1214 has placed tool results and images in call order.
+                _normalize_messages(messages)
+                conversation = [dict(copy.deepcopy(x)) for x in messages]
+                for msg in conversation:
+                    if "reasoning" in msg:
+                        msg["reasoning_content"] = msg["reasoning"]
+            else:
+                conversation = _normalize_messages(messages)
             if tools:
                 system = next((m for m in conversation if m["role"] == "system"), None)
                 if system is None:
@@ -121,6 +134,9 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                     "or an integer within [1, 100] in chat_template_kwargs"
                 )
 
+            if is_1214:
+                from .mi250_ds1214_bridge import render1214
+                return render1214(self, conversation, image_order, kwargs, thinking, effort)
             prompt = encode_messages(
                 conversation,
                 thinking_mode="thinking" if thinking else "chat",

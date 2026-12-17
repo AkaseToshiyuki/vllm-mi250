@@ -133,5 +133,10 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     def _apply_chat_template(self, *args, **kwargs):
         image_order: list[int] = []
         kwargs["image_order"] = image_order
+        # Keep the 1214 control-span metadata private to its encoder. The
+        # standard text intermediate would turn quoted delimiters into tokens.
+        import os
+        if os.environ.get("MI250_V41_RELEASE") == "1214":
+            kwargs["tokenize"] = True
         prompt_raw = self.get_tokenizer().apply_chat_template(*args, **kwargs)
         return prompt_raw, image_order
