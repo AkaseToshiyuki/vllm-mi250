@@ -148,3 +148,49 @@ Splitting the producer and peer reduction into two chunks cost more than it
 hid. The original top-k selector also changed order on identical input and
 selected different equal-scoring IDs under all-way ties. Score equality alone
 does not establish identical downstream behavior.
+
+## 1214 evaluation of paged gather and interleaved expert projections
+
+R70 compared the same TP8/EP8 service at five DSpark draft tokens against
+54319be. The experiment kept the original checkpoint, BF16 rounding points
+and the order of MFMA accumulation. It interleaved corresponding 16-column
+gate and up tiles with their scales at load time, looked up the original
+FP32 gate expression by BF16 bits, and wrote the product directly into the
+down-projection layout. Both 16-row and 32-row tiles used the fused path.
+
+On 46 cases with local routes, 44 expert graphs ran faster, with a median
+2.92% reduction in elapsed time. Two cases with only two local routes
+regressed by 4.65% and 11.58%. All 460,922,880 checked BF16 values matched
+across 51 cases, including empty routes. Gathering eight rows per program
+reduced time by 22–30% on the 584-byte, 64-row-page single-request samples
+with 16,384 to 184,317 rows. A separate check of the final dispatch matched
+the original gather on 32 cases with 32- and 64-row pages.
+
+We ran 14 synthetic workloads twice per build with thinking disabled and
+repeated five long workloads twice in reverse build order. Each build
+generated 87,024 tokens across 193 timed requests. The long concurrent
+workloads shared 204,672 prefix tokens. Aggregate decode excludes the first
+chunk per request and spans the whole batch through the last completion.
+End-to-end throughput includes time to first output.
+
+| Workload | Baseline decode (tok/s) | Candidate decode (tok/s) | End-to-end change |
+| --- | ---: | ---: | ---: |
+| Short code | 102.80 | 109.15 | +5.77% |
+| Short, 12 concurrent | 629.60 | 647.25 | +2.64% |
+| Long Chinese | 73.72 | 74.03 | +0.45% |
+| Long code | 120.12 | 121.97 | +1.48% |
+| Long code, 12 concurrent | 498.27 | 503.43 | +1.23% |
+| Long Chinese, 12 concurrent | 374.88 | 377.60 | +0.12% |
+
+All 228 fixed positions matched in their top choices and recorded log
+probabilities. Seven of eight free-form Chinese strings matched. Both long
+retrieval checks recovered the marker, with one punctuation difference and
+different log probabilities. Median prefill for 204,720 uncached tokens
+fell from 30.810 to 30.592 seconds. First-run prefill speedups at shorter
+lengths mostly disappeared when the baseline was warm.
+
+Mean end-to-end throughput increased in 13 of 14 workloads, with a median
+gain of 1.21%. Only six workloads improved on more than half of their
+paired runs. The average of the per-run median times to first output for
+12 concurrent long Chinese requests rose from 1.37 to 1.93 seconds, with
+substantial variation across runs. The serving path remains at R69.
